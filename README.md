@@ -1,30 +1,99 @@
-# Rock watch port
+# PebbleOS for the Kospet Rock
 
-Changes that let [PebbleOS](https://github.com/coredevices/PebbleOS) run on the Kospet Rock (nRF52840). Only the changes: no PebbleOS
-source, no fonts, no installable firmware.
+Patches, build scripts and an automatic update system that make [PebbleOS](https://github.com/coredevices/PebbleOS) run on the Kospet Rock
+(Hopofit C16, nRF52840), a 240x280 colour touch watch.
 
-> Unofficial. Not made, endorsed or supported by Core Devices, Kospet or Espruino. Pebble and PebbleOS are trademarks of Core Devices LLC;
-> the names only say what this works with. Please don't ask them for support. Flashing can make a watch unusable: at your own risk.
+> Unofficial. Not made, endorsed or supported by Core Devices, Kospet or Espruino. Pebble and PebbleOS are trademarks of Core Devices LLC; the
+> names only say what this works with. Please don't ask them for support. Flashing can make a watch unusable: at your own risk. Heart rate is
+> for hobby use, not medical.
 
-Works on the watch: colour display (Pebble Time apps, 144x168, scaled), touch, buttons, vibration, raise to wake, heart rate, battery estimate,
-updates and switching from the phone with Rock Updater. Used with Android; iPhone notifications are untested. Heart rate is for hobby use, not medical.
+**Just want it on your watch?** Get Rock Updater and the builds from [rock-releases](https://github.com/TheCez/rock-releases).
 
-- `apply.sh` gets PebbleOS at the right revision and applies `patches/`
-- `scripts/rock_release_all.sh pt_crisp` builds it, checks it and makes the update file; the other `check_*` are tests on the computer
-- `asset_installer/` the small program that stores the system's pictures and fonts on the watch
+## What works
 
-The scripts expect, in this folder: PebbleOS's SDK 0.1.21 in `.sdk-0.1.21` (and an Arm GCC in `.sdk`), a Python environment with PebbleOS's
-requirements in `.venv`, host tools in `build/sysroot` (or on `PATH`), and `keys/espruino_dfu_private_key.pem`: the key Espruino publishes as
-`targets/nrf5x_dfu/dfu_private_key.pem`, the only one the Rock's bootloader accepts. Rock Updater next to this folder, as
-`kospet_rock_updater`, and this folder named `kospet_rock_pebble_os`. Comments name some notes (`reports/...`) that aren't published.
+Colour display as a Pebble Time (144x168 apps, scaled to fill the screen), touch, two buttons mapped to Pebble's four, vibration, raise and
+twist to wake, heart rate, battery level with a time estimate, notifications, calls, music with artwork, weather, apps and watchfaces from the
+store, updates from the phone, quick switching with Espruino.
 
-**Don't share what you build.** PebbleOS's resources include fonts whose licence isn't clear to us.
+Doesn't: iPhone notifications and music (Android only), microphone and speaker (the watch has none), Workout app (no space).
 
-The heart rate driver, raise to wake and the battery curve were written after studying how the watch's original firmware behaves, to make the
-sensor work with other software. No original firmware is included here.
+## What we changed in PebbleOS
+
+Everything is switched by options, so other boards build as before.
+
+| Area | Change | Why |
+| --- | --- | --- |
+| Start-up | Runs at `0x26000` behind the installed Espruino bootloader; never enables the SoftDevice, never writes UICR | No debug port: the bootloader is the only way in |
+| Clock | 32 kHz from the calibrated internal RC; frees a calibration left stuck by the previous system | No crystal |
+| Watchdog, recovery | Runs from reset; escape to update mode; the last crash is shown in Settings | No reset button |
+| Display | New ST7789 driver: RGB444, 3:2 scaling with thin lines kept crisp, panel sleep | Other screen |
+| Touch | CST816S with its stock firmware, wake on double tap | |
+| Buttons | Tap and hold codes: two buttons act as four | |
+| Motion | New SC7A20 driver: FIFO streaming, raise and twist to wake | |
+| Heart rate | New HRS3603 driver and spectral estimator, rests when the watch isn't worn | |
+| Battery | The cell's own curve, drain estimate, DC/DC converter, slower idle phone link | |
+| Platform | A Basalt (Pebble Time) colour platform with its resource list | 256 KB RAM can't hold a larger one |
+| Bluetooth | Own address, apart from Espruino's | Pairing survives switching |
+| Music | Artwork on this platform too | |
+| Phone updates | Nordic DFU service that restarts into the bootloader, and reports the assets' checksum | For Rock Updater |
+| Size | What the Rock has no hardware for is off: voice, analytics, developer endpoints, iPhone clients | The firmware must end below `0xF5000` |
+
+## How it is kept up to date
+
+Only the differences live here. `upstream.env` names the PebbleOS commit they were made for; `apply.sh` fetches that commit and applies them.
+
+```
+ twice a month            conflict or failed check?
+ newest PebbleOS ──▶ git moves the patches ──▶ Copilot repairs them (AGENTS.md) ──▶ guard ──▶ build + checks ──▶ beta in rock-releases
+                                └──────────────── no: no AI used ───────────────────┘   └─ start-up code touched, too large, a check failed:
+                                                                                            stop, open an issue, a human decides
+```
+
+- **Guard** (`scripts/guard.py`, rules in `boot/guard.txt`): start-up code, board settings and features can't change unseen.
+- **Checks** (`scripts/check_all.sh`): the port's tests; device order and parents, settings, RAM layout; sizes of firmware, assets and stored
+  copy; signature; the installer and switch programs run on an emulated chip.
+- Copilot has no write access and can't release; its patches are checked and built again on a clean machine.
+- Builds come out as **beta**. After trying one on a watch, run **Release** in rock-releases to make it the latest.
+
+A check on a computer can't prove that a watch starts. That is why betas exist.
+
+### Automation: set up once
+
+| Secret of this repository | What | 
+| --- | --- |
+| `COPILOT_TOKEN` | A [fine-grained token](https://github.com/settings/personal-access-tokens/new) of an account with Copilot, with the account permission "Copilot Requests" and nothing else |
+| `RELEASES_KEY` | Deploy key with write access to rock-releases |
+| `UPDATER_KEY` | Deploy key with read access to rock-updater; not needed once that is public |
+
+If an update stops for a human: read the issue, look at the branch `upstream/...`, and either fix the patches as `AGENTS.md` describes, or run
+**Follow upstream** again with "I have read the start-up changes".
+
+## Build it yourself
+
+Linux, the [PebbleOS SDK](https://github.com/coredevices/PebbleOS-SDK) and PebbleOS's [requirements](https://github.com/coredevices/PebbleOS/blob/main/docs/getting_started),
+or the image `ghcr.io/coredevices/pebbleos-docker`.
+
+```bash
+git clone https://github.com/TheCez/rock-updater
+git clone https://github.com/TheCez/pebbleos-kospet-rock && cd pebbleos-kospet-rock
+./apply.sh && scripts/setup.sh && scripts/check_all.sh
+```
+
+The update file is `build/releases/pt_crisp/rock_pt_crisp_update.zip`; other looks are listed in `scripts/rock_release_all.sh`.
+
+## Credits
+
+[Core Devices](https://github.com/coredevices) and everyone behind PebbleOS, and Google for opening it. [Gordon Williams](https://www.espruino.com)
+for Espruino and its bootloader. [jeffmer](https://github.com/jeffmer/WatchApps) (display start sequence), [fanoush](https://github.com/fanoush/ds-d6)
+(the Rock's pins and bootloader notes) and Aaron Christophel ([atc1441](https://github.com/atc1441/DaFlasherFiles), DaFlasher), without whom
+this watch would still run only its original firmware. The ports for [Bangle.js 2](https://github.com/deep-gaurav/pebbleos-banglejs2) showed that
+PebbleOS runs on this chip.
+
+The heart rate driver, raise to wake and battery curve were written after studying how the watch's original firmware behaves, to make the
+hardware work with other software. No original firmware is included. Some comments name notes (`reports/...`) that aren't published.
 
 ## Licence
 
-Apache License 2.0 (`LICENSE`), as PebbleOS. Except: `drivers/sensor/accel/sc7a20_twist.h`, from Espruino, MPL-2.0 (`LICENSES/MPL-2.0.txt`);
-the display's init sequence, from jeffmer's WatchApps, MIT (`LICENSES/MIT-WatchApps.txt`); `boards/rock/rock.dts`, GPL-2.0-only or BSD-2-Clause,
-as PebbleOS's other boards.
+Apache-2.0 (`LICENSE`), as PebbleOS. Except: `drivers/sensor/accel/sc7a20_twist.h`, from Espruino, MPL-2.0 (`LICENSES/MPL-2.0.txt`); the
+display's start sequence, from jeffmer's WatchApps, MIT (`LICENSES/MIT-WatchApps.txt`); `boards/rock/rock.dts`, GPL-2.0-only or BSD-2-Clause, as
+PebbleOS's other boards. PebbleOS builds contain fonts from upstream's resources whose licence isn't stated there.

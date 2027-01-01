@@ -1,0 +1,20 @@
+# Rules of scripts/guard.py for automatic updates.
+allowed patches/*.patch
+allowed upstream.env
+# Start-up: clock, watchdog, memory, device table, recovery. Each of these has hung a real watch before (docs/BOOT.md).
+locked boards/rock/rock.c
+locked boards/rock/rock.h
+locked boards/rock/rock.dts
+locked boards/rock/defconfig
+locked drivers/base/device.c
+locked drivers/clk/*
+locked drivers/spi/nrf5.c
+locked drivers/watchdog/*
+locked soc/nordic/nrf52/*
+locked third_party/nimble/transport/*
+locked pebble/apps/normal/boards/rock.overlay
+locked pebble/apps/common/system/nordic_dfu_service.c
+locked pebble/apps/common/system/fw_reset.c
+locked pebble/apps/common/system/reset_keys.c
+keep pebble/apps/normal/boards/rock.conf
+keep boards/rock/Kconfig.defconfig

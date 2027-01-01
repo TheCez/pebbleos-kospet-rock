@@ -1,0 +1,58 @@
+# Builds the firmware from patches/, checks it, and hands it to the releases repository.
+name: Build
+on:
+  push:
+    branches: [main]
+    paths: [patches/**, upstream.env, apply.sh, scripts/**, asset_installer/**, boot/**, .github/workflows/build.yml]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref: { type: string, required: true }
+      notes: { type: string, default: '' }
+    secrets:
+      RELEASES_KEY: { required: true }
+      UPDATER_KEY: { required: false }
+permissions:
+  contents: read
+concurrency: { group: "build-${{ inputs.ref || github.ref }}" }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container: { image: 'ghcr.io/coredevices/pebbleos-docker:v23' }
+    defaults: { run: { shell: bash } }
+    outputs: { version: "${{ steps.version.outputs.version }}" }
+    steps:
+      - run: git config --system --add safe.directory '*'
+      - uses: actions/checkout@v7
+        with: { ref: "${{ inputs.ref || github.sha }}", path: port, persist-credentials: false }
+      - uses: actions/checkout@v7
+        with: { repository: TheCez/rock-updater, path: rock-updater, persist-credentials: false, ssh-key: "${{ secrets.UPDATER_KEY }}" }
+      - name: PebbleOS with our patches
+        run: cd port && ./apply.sh && pip install -q -r worktrees/core-build/requirements.txt && scripts/setup.sh
+      - name: Build and check
+        run: cd port && scripts/check_all.sh | tee check.log
+      - id: version
+        name: Summary
+        run: |
+          cd port; v="$(git -C worktrees/core-build describe --always)"; echo "version=$v" >> "$GITHUB_OUTPUT"
+          { echo "**PebbleOS $v for the Kospet Rock**"; echo; sed -n '/^| Part/,/^CHECK_OK/p' check.log | grep '^|'; } | tee -a "$GITHUB_STEP_SUMMARY" > sizes.md
+          mkdir out; cp build/releases/pt_crisp/rock_pt_crisp_update.zip out/rock_pebbleos_update.zip; cp sizes.md upstream.env out/
+      - uses: actions/upload-artifact@v7
+        with: { name: firmware, path: port/out, if-no-files-found: error }
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: "${{ inputs.ref || github.sha }}", persist-credentials: false }
+      - uses: actions/download-artifact@v8
+        with: { name: firmware, path: out }
+      - env:
+          RELEASES_KEY: "${{ secrets.RELEASES_KEY }}"
+          NOTES: "${{ inputs.notes }}"
+          VERSION: "${{ needs.build.outputs.version }}"
+        run: |
+          . ./upstream.env
+          { cat out/sizes.md; echo; echo "Upstream: https://github.com/coredevices/PebbleOS/commit/$UPSTREAM_REV"; echo; echo "Passed the automatic checks. Not tried on a watch yet."; echo; printf '%s\n' "$NOTES"; echo; echo "One file (sc7a20_twist.h) is MPL-2.0, the rest Apache-2.0. For the source code of this build, open an issue in this repository: you get it free of charge."; } > notes.md
+          scripts/publish.sh "pebbleos-$VERSION" "PebbleOS $VERSION" notes.md out/rock_pebbleos_update.zip

@@ -11,11 +11,8 @@
 # Each mode has its own resource pack: provision the matching one when switching between pt*,
 # pt2_color and bw (the pt* variants share one pack).
 set -euo pipefail
-REAL_HOME="$HOME"; P="$(cd "$(dirname "$0")/.." && pwd)"; W="$P/worktrees/core-build"; S="$P/build/sysroot"
-export HOME="$P/.home" TMPDIR="$P/.tmp" PATH="$P/.venv/bin:$S/usr/bin:$S/usr/lib/llvm-18/bin:$PATH"
-export LD_LIBRARY_PATH="$S/usr/lib/x86_64-linux-gnu:$S/usr/lib/llvm-18/lib:${LD_LIBRARY_PATH:-}"
-# PebbleOS SDK 0.1.21 (64-bit time_t), as SDK_VERSION asks since the 2026-12 rebase
-. "$P/.sdk-0.1.21/env.sh"
+. "$(dirname "$0")/env.sh"
+export REAL_HOME HOME="$P/.home" TMPDIR="$P/.tmp"; mkdir -p "$HOME" "$TMPDIR" "$P/build/logs" "$P/build/releases"
 
 PT="-DCONFIG_PLATFORM_BASALT=y -DCONFIG_PLATFORM_FLINT=n"
 flags() {
@@ -39,8 +36,8 @@ for n in "${NAMES[@]}"; do
   echo "== $n"
   ( cd "$W" && rm -rf "$B" && pbl configure --board rock -b "$B" pebble/apps/normal $(flags "$n") >/dev/null && pbl build -b "$B" > "$P/build/logs/build_$n.log" || { grep -E "error:|overflow|region" "$P/build/logs/build_$n.log"; exit 1; } )
   rm -rf "$O"
-  HOME="$REAL_HOME" ROCK_BUILD="$B" ROCK_OUT="$O" bash "$P/scripts/make_rock_release.sh" > "$P/build/release_$n.pkg.log"; grep -E "RAM_LAYOUT|DFU_OK" "$P/build/release_$n.pkg.log"
-  bash "$P/scripts/check_device_parents.sh" "$O/pebbleos_rock.elf"
+  ROCK_BUILD="$B" ROCK_OUT="$O" bash "$P/scripts/make_rock_release.sh" > "$P/build/release_$n.pkg.log"; grep -E "RAM_LAYOUT|DFU_OK" "$P/build/release_$n.pkg.log"
+  python3 "$P/scripts/check_boot.py" "$B" "$W"
   ( cd "$O"
     mv pebbleos_rock_dfu.zip "rock_${n}_dfu.zip"
     mv system_resources.pbpack "rock_${n}_resources.pbpack"
@@ -49,10 +46,10 @@ for n in "${NAMES[@]}"; do
     mv pebbleos_rock_app.hex "rock_${n}_app.hex"; mv pebbleos_rock.elf "rock_${n}.elf"; mv pebbleos_rock.bin "rock_${n}.bin"
     # One file with firmware and assets for the Rock Updater app. Its version is the one the firmware
     # reports. pt2_color's assets are too large for one DFU image: Espruino script only.
-    if HOME="$REAL_HOME" bash "$P/asset_installer/build.sh" "rock_${n}_resources.pbpack" "rock_${n}_assets_dfu.zip" > "$P/build/release_$n.assets.log" 2>&1; then
+    if bash "$P/asset_installer/build.sh" "rock_${n}_resources.pbpack" "rock_${n}_assets_dfu.zip" > "$P/build/release_$n.assets.log" 2>&1; then
       rm -f "rock_${n}_assets_dfu.elf"
-      HOME="$REAL_HOME" bash "$P/../kospet_rock_updater/switcher/build.sh" 0 "rock_${n}_dfu.zip" "$P/build/store_$n.zip"
-      python3 "$P/scripts/make_update_bundle.py" "$n" "$(git -C "$W" describe --always --dirty)" \
+      bash "$UPDATER/switcher/build.sh" 0 "rock_${n}_dfu.zip" "$P/build/store_$n.zip"
+      python3 "$UPDATER/switcher/make_update_bundle.py" "$n" "$(git -C "$W" describe --always --dirty)" \
         "rock_${n}_dfu.zip" "rock_${n}_assets_dfu.zip" "rock_${n}_resources.pbpack" "$P/build/store_$n.zip" "rock_${n}_update.zip"
     elif grep -q "region .FLASH. overflowed" "$P/build/release_$n.assets.log"; then
       echo "NO_BUNDLE $n: the assets are too large for one DFU image"

@@ -1,0 +1,112 @@
+# Twice a month: moves the patches to the newest PebbleOS. git does it alone when nothing conflicts and every check passes;
+# otherwise Copilot repairs the patches. The result is checked again on a clean machine, by rules Copilot can't change,
+# then built, released and put on main. Anything that fails opens an issue and changes nothing.
+name: Follow upstream
+on:
+  schedule: [{ cron: '17 4 1,16 * *' }]
+  workflow_dispatch:
+    inputs:
+      revision: { description: 'PebbleOS commit (empty: the newest)', default: '' }
+      boot_reviewed: { description: 'I have read the start-up changes: let them pass', type: boolean, default: false }
+permissions:
+  contents: read
+concurrency: { group: upstream }
+jobs:
+  patch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container: { image: 'ghcr.io/coredevices/pebbleos-docker:v23' }
+    defaults: { run: { shell: bash } }
+    outputs: { moved: "${{ steps.look.outputs.moved }}", rev: "${{ steps.look.outputs.rev }}", ai: "${{ steps.git.outputs.ai }}" }
+    steps:
+      - run: git config --system --add safe.directory '*'
+      - uses: actions/checkout@v7
+        with: { path: port, persist-credentials: false }
+      - uses: actions/checkout@v7
+        with: { repository: TheCez/rock-updater, path: rock-updater, persist-credentials: false, ssh-key: "${{ secrets.UPDATER_KEY }}" }
+      - id: look
+        name: Is there anything new?
+        env: { WANT: "${{ inputs.revision }}" }
+        run: |
+          cd port; . ./upstream.env
+          rev="${WANT:-$(git ls-remote "$UPSTREAM_REPO" "refs/heads/$UPSTREAM_BRANCH" | cut -f1)}"
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || { echo "not a full commit hash: $rev"; exit 1; }
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          [ "$rev" = "$UPSTREAM_REV" ] && echo "Nothing new upstream." >> "$GITHUB_STEP_SUMMARY" || echo "moved=yes" >> "$GITHUB_OUTPUT"
+      - id: git
+        if: steps.look.outputs.moved
+        name: Move the patches with git
+        env: { REV: "${{ steps.look.outputs.rev }}" }
+        run: |
+          cd port; . ./upstream.env; old=$UPSTREAM_REV; mkdir -p build
+          r=0; scripts/rebase.sh "$REV" 2>&1 | tee build/problem.log || r=$?
+          scripts/upstream_report.sh "$old" "$REV" > build/report.md; cat build/report.md >> "$GITHUB_STEP_SUMMARY"
+          git -C worktrees/core-build submodule update -q --init --recursive --depth 1 --jobs 8
+          pip install -q -r worktrees/core-build/requirements.txt; scripts/setup.sh
+          if [ $r = 0 ] && scripts/check_all.sh 2>&1 | tee build/problem.log; then echo "Moved by git alone; no AI needed." >> "$GITHUB_STEP_SUMMARY"
+          else echo "ai=yes" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.git.outputs.ai
+        uses: actions/setup-node@v7
+        with: { node-version: 24 }
+      - if: steps.git.outputs.ai
+        name: Copilot repairs the patches
+        timeout-minutes: 75
+        env: { COPILOT_GITHUB_TOKEN: "${{ secrets.COPILOT_TOKEN }}" }
+        run: |
+          [ -n "$COPILOT_GITHUB_TOKEN" ] || { echo "::error::The patches need repair, but the secret COPILOT_TOKEN is missing (README, Automation)."; exit 1; }
+          npm install -g @github/copilot >/dev/null; cd port
+          copilot -p "$(cat .github/upstream-prompt.md)" --allow-all-tools --deny-tool='shell(git push)' --no-ask-user
+      - if: steps.git.outputs.ai
+        name: Check Copilot's work
+        run: cd port && scripts/check_all.sh && { echo "### Repaired by Copilot"; cat build/agent-report.md 2>/dev/null || echo "(no report)"; } | tee -a "$GITHUB_STEP_SUMMARY" > build/agent.md
+      - if: steps.look.outputs.moved
+        run: cd port && mkdir -p move/patches && cp patches/*.patch move/patches/ && cp upstream.env build/report.md move/ && { cp build/agent.md move/ 2>/dev/null || true; }
+      - if: steps.look.outputs.moved
+        uses: actions/upload-artifact@v7
+        with: { name: move, path: port/move, if-no-files-found: error }
+  judge: # a clean machine, with the rules of main: nothing the repair did to its own machine counts here
+    needs: patch
+    if: needs.patch.outputs.moved
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    outputs: { branch: "${{ steps.push.outputs.branch }}", notes: "${{ steps.push.outputs.notes }}" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: move, path: /tmp/move }
+      - id: push
+        env: { REV: "${{ needs.patch.outputs.rev }}", REVIEWED: "${{ inputs.boot_reviewed }}" }
+        run: |
+          for f in patches/*.patch; do cp "/tmp/move/$f" "$f"; done
+          sed -i "s/^UPSTREAM_REV=.*/UPSTREAM_REV=$REV/" upstream.env; cmp upstream.env /tmp/move/upstream.env
+          r=0; python3 scripts/guard.py HEAD patches | tee /tmp/guard.md || r=$?; cat /tmp/guard.md >> "$GITHUB_STEP_SUMMARY"
+          b="upstream/${REV:0:12}"; git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -qb "$b"; git add patches upstream.env; git commit -qm "Move to PebbleOS ${REV:0:12}"; git push -qf origin "$b"
+          { echo "branch=$b"; echo "notes<<END_OF_NOTES_7341"; cat /tmp/move/report.md /tmp/move/agent.md 2>/dev/null | head -c 20000; echo; echo END_OF_NOTES_7341; } >> "$GITHUB_OUTPUT"
+          [ $r = 0 ] || [ "$REVIEWED" = true ] || { echo "::error::A human must look at the changes on the branch $b"; exit 1; }
+  build:
+    needs: judge
+    uses: ./.github/workflows/build.yml
+    with: { ref: "${{ needs.judge.outputs.branch }}", notes: "${{ needs.judge.outputs.notes }}" }
+    secrets: inherit
+  land:
+    needs: [judge, build]
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
+      - env: { B: "${{ needs.judge.outputs.branch }}" }
+        run: git fetch -q origin "$B" && git merge -q --ff-only FETCH_HEAD && git push -q origin HEAD:main && git push -q origin --delete "$B"
+  trouble:
+    needs: [patch, judge, build, land]
+    if: failure()
+    runs-on: ubuntu-24.04
+    permissions: { issues: write }
+    steps:
+      - env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}", REV: "${{ needs.patch.outputs.rev }}", RUN: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" }
+        run: |
+          t="Upstream update needs a human"
+          body="Moving to upstream \`${REV:-unknown}\` failed. Nothing was released and main is unchanged. What happened: $RUN"
+          n="$(gh issue list --state open --search "\"$t\" in:title" --json number -q '.[0].number')"
+          if [ -n "$n" ]; then gh issue comment "$n" -b "$body"; else gh issue create -t "$t" -b "$body"; fi

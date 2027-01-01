@@ -545,6 +545,17 @@ index eeb72599785eaca8cef42e6d4f3e581333e9e83f..9e82f298298b312f1bde06deb32acf80
  
    PBL_LOG_DBG("mV Raw: %" PRIu16 " Ratio: %" PRIu32 " Percent: %" PRIu32,
                s_last_battery_state.voltage, s_last_battery_state.percent,
+diff --git a/pebble/apps/common/services/bluetooth/CMakeLists.txt b/pebble/apps/common/services/bluetooth/CMakeLists.txt
+index 7381acf7549f3e5e20b85600b8417b2c2eb1ae81..08fb447da7ca434f7e7f15e7eef762e869b69e4c 100644
+--- a/pebble/apps/common/services/bluetooth/CMakeLists.txt
++++ b/pebble/apps/common/services/bluetooth/CMakeLists.txt
+@@ -18,3 +18,6 @@ pbl_library_sources_ifdef(CONFIG_BT_SERVICE_BAS battery_level.c)
+ pbl_library_sources_ifdef(CONFIG_SERVICE_BLUETOOTH_HANDSFREE handsfree.c)
+ pbl_library_sources_ifdef(CONFIG_SETTINGS bt_settings.c)
+ pbl_library_sources_ifdef(CONFIG_SHELL shell.c)
++if(NOT CONFIG_BT_ANCS_CLIENT AND NOT CONFIG_BT_AMS_CLIENT)
++  pbl_library_sources(ios_none.c)
++endif()
 diff --git a/pebble/apps/common/services/bluetooth/bonding.c b/pebble/apps/common/services/bluetooth/bonding.c
 index 5363bfb9ac1ab937ae9d24205d3ffeaf4852df84..d7526ccfab6a4f70d3a89e0dc8b1695e93fc71cb 100644
 --- a/pebble/apps/common/services/bluetooth/bonding.c
@@ -563,6 +574,28 @@ index 5363bfb9ac1ab937ae9d24205d3ffeaf4852df84..d7526ccfab6a4f70d3a89e0dc8b1695e
  }
  
  struct others {
+diff --git a/pebble/apps/common/services/bluetooth/ios_none.c b/pebble/apps/common/services/bluetooth/ios_none.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5f1ca0cff96e562a30400a7e732b92769e6c4fe
+--- /dev/null
++++ b/pebble/apps/common/services/bluetooth/ios_none.c
+@@ -0,0 +1,16 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++/* For a build without the iOS clients (BT_ANCS_CLIENT, BT_AMS_CLIENT): what the phone and timeline
++ * services still name. Without ANCS there are no such notifications or calls to act on. */
++
++#include <pebble/services/music_ams.h>
++#include <pebble/services/notifications/ancs/ancs.h>
++
++PBL_WIRE_CHANNEL_DEFINE(ancs_disconnected_chan);
++
++void ancs_perform_action(uint32_t notification_uid, uint8_t action_id) {
++}
++
++void ams_music_disconnect(void) {
++}
 diff --git a/pebble/apps/common/services/compositor/compositor.c b/pebble/apps/common/services/compositor/compositor.c
 index 1796a3c016f9b528d19197f5383db6f238998691..f037f13daf24526fb62f872dc641d756e5235823 100644
 --- a/pebble/apps/common/services/compositor/compositor.c
@@ -1101,10 +1134,10 @@ index 5ea317f419b0ebe4a0fc49e02431a66f0c7c8072..180d205efec8219c2e23301e0478096c
  
 diff --git a/pebble/apps/normal/boards/rock.conf b/pebble/apps/normal/boards/rock.conf
 new file mode 100644
-index 0000000000000000000000000000000000000000..8d8769804ecc360adedbe4f8eb3dc5f2351853bb
+index 0000000000000000000000000000000000000000..45d00dab8c6f1495860c1ae4221287f49853b525
 --- /dev/null
 +++ b/pebble/apps/normal/boards/rock.conf
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,88 @@
 +# Pebble firmware settings for the Kospet Rock board.
 +
 +# Default SDK platform: Flint, 144x168 black and white (the Rock's 240x280 panel at exactly 5/3).
@@ -1169,8 +1202,11 @@ index 0000000000000000000000000000000000000000..8d8769804ecc360adedbe4f8eb3dc5f2
 +# Another address than the Rock's Espruino, whose pairing otherwise replaces this one on the phone
 +CONFIG_NIMBLE_ID_ADDR_NRF5X_SECOND=y
 +CONFIG_SERVICE_PRF_UPDATE_INSTALL=n
-+# Resources are provisioned through Espruino, not the imaging endpoint; no debug shell for names.
-+CONFIG_SERVICE_IMAGING_ENDPOINT=n
++# iPhone notifications and music: they need service discovery, which went with the central role
++# (below), so they can't work on the Rock. 11 KB.
++CONFIG_BT_ANCS_CLIENT=n
++CONFIG_BT_AMS_CLIENT=n
++# No debug shell for names.
 +CONFIG_DEVICE_NAMES=n
 +# A watch is a peripheral: no scanning or central role in the controller and host.
 +CONFIG_NIMBLE_BLE_ROLE_CENTRAL=n
