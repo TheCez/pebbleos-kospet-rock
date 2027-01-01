@@ -1,6 +1,7 @@
 # Twice a month: moves the patches to the newest PebbleOS. git does it alone when nothing conflicts and every check passes;
 # otherwise Copilot repairs the patches. The result is checked again on a clean machine, by rules Copilot can't change,
-# then built, released and put on main. Anything that fails opens an issue and changes nothing.
+# then goes onto the branch beta, and out as a beta. main only changes with the Release action, after a test on a watch.
+# Anything that fails opens an issue and changes nothing.
 name: Follow upstream
 on:
   schedule: [{ cron: '17 4 1,16 * *' }]
@@ -21,7 +22,7 @@ jobs:
     steps:
       - run: git config --system --add safe.directory '*' && apt-get -qq update && apt-get -qq install -y curl openssh-client unzip zlib1g-dev >/dev/null
       - uses: actions/checkout@v7
-        with: { path: port, fetch-depth: 0, persist-credentials: false }
+        with: { ref: beta, path: port, fetch-depth: 0, persist-credentials: false }
       - uses: actions/checkout@v7
         with: { repository: TheCez/rock-updater, path: rock-updater, persist-credentials: false, ssh-key: "${{ secrets.UPDATER_KEY }}" }
       - id: look
@@ -69,14 +70,15 @@ jobs:
       - if: steps.look.outputs.moved
         uses: actions/upload-artifact@v7
         with: { name: move, path: port/move, if-no-files-found: error }
-  judge: # a clean machine, with the rules of main: nothing the repair did to its own machine counts here
+  judge: # a clean machine, with the rules of the branch: nothing the repair did to its own machine counts here
     needs: patch
     if: needs.patch.outputs.moved
     runs-on: ubuntu-24.04
     permissions: { contents: write }
-    outputs: { branch: "${{ steps.push.outputs.branch }}", notes: "${{ steps.push.outputs.notes }}" }
+    outputs: { commit: "${{ steps.push.outputs.commit }}", notes: "${{ steps.push.outputs.notes }}" }
     steps:
       - uses: actions/checkout@v7
+        with: { ref: beta }
       - uses: actions/download-artifact@v8
         with: { name: move, path: /tmp/move }
       - id: push
@@ -85,26 +87,17 @@ jobs:
           for f in patches/*.patch; do cp "/tmp/move/$f" "$f"; done
           sed -i "s/^UPSTREAM_REV=.*/UPSTREAM_REV=$REV/" upstream.env; cmp upstream.env /tmp/move/upstream.env
           r=0; python3 scripts/guard.py HEAD patches | tee /tmp/guard.md || r=$?; cat /tmp/guard.md >> "$GITHUB_STEP_SUMMARY"
-          b="upstream/${REV:0:12}"; git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -qb "$b"; git add patches upstream.env; git commit -qm "Move to PebbleOS ${REV:0:12}"; git push -qf origin "$b"
-          { echo "branch=$b"; echo "notes<<END_OF_NOTES_7341"; cat /tmp/move/report.md /tmp/move/agent.md 2>/dev/null | head -c 20000; echo; echo END_OF_NOTES_7341; } >> "$GITHUB_OUTPUT"
-          [ $r = 0 ] || [ "$REVIEWED" = true ] || { echo "::error::A human must look at the changes on the branch $b"; exit 1; }
+          [ $r = 0 ] || [ "$REVIEWED" = true ] || { echo "::error::A human must decide: the changes are in this run's file \"move\". To accept them, run Follow upstream again with the start-up box ticked."; exit 1; }
+          git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add patches upstream.env; git commit -qm "Move to PebbleOS ${REV:0:12}"; git push -q origin HEAD:beta
+          { echo "commit=$(git rev-parse HEAD)"; echo "notes<<END_OF_NOTES_7341"; cat /tmp/move/report.md /tmp/move/agent.md 2>/dev/null | head -c 20000; echo; echo END_OF_NOTES_7341; } >> "$GITHUB_OUTPUT"
   build:
     needs: judge
     uses: ./.github/workflows/build.yml
-    with: { ref: "${{ needs.judge.outputs.branch }}", notes: "${{ needs.judge.outputs.notes }}" }
+    with: { ref: "${{ needs.judge.outputs.commit }}", notes: "${{ needs.judge.outputs.notes }}" }
     secrets: inherit
-  land:
-    needs: [judge, build]
-    runs-on: ubuntu-24.04
-    permissions: { contents: write }
-    steps:
-      - uses: actions/checkout@v7
-        with: { fetch-depth: 0 }
-      - env: { B: "${{ needs.judge.outputs.branch }}" }
-        run: git fetch -q origin "$B" && git merge -q --ff-only FETCH_HEAD && git push -q origin HEAD:main && git push -q origin --delete "$B"
   trouble:
-    needs: [patch, judge, build, land]
+    needs: [patch, judge, build]
     if: failure()
     runs-on: ubuntu-24.04
     permissions: { issues: write }
@@ -112,6 +105,6 @@ jobs:
       - env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}", REV: "${{ needs.patch.outputs.rev }}", RUN: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" }
         run: |
           t="Upstream update needs a human"
-          body="Moving to upstream \`${REV:-unknown}\` failed. Nothing was released and main is unchanged. What happened: $RUN"
+          body="Moving to upstream \`${REV:-unknown}\` failed. Nothing was released, and main is unchanged. What happened: $RUN"
           n="$(gh issue list --state open --search "\"$t\" in:title" --json number -q '.[0].number')"
           if [ -n "$n" ]; then gh issue comment "$n" -b "$body"; else gh issue create -t "$t" -b "$body"; fi

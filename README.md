@@ -54,7 +54,8 @@ Only the differences live here. `upstream.env` names the PebbleOS commit they we
   copy; signature; the installer and switch programs run on an emulated chip.
 - Copilot has no write access and can't release; its patches are checked and built again on a clean machine.
 - Nothing new for the Rock upstream: no build, and no update in the app. The build number only goes up when the firmware changes.
-- Builds come out as **beta**. After trying one on a watch, run **Release** in rock-releases to make it the latest.
+- Two branches: **beta** has the newest patches, **main** those tried on a watch. Automatic updates go onto beta and come out as a beta build.
+- After trying it on a watch, run **Actions → Release**: it merges beta into main and makes that build the latest. Own changes go onto beta too.
 
 A check on a computer can't prove that a watch starts. That is why betas exist.
 
@@ -66,8 +67,8 @@ A check on a computer can't prove that a watch starts. That is why betas exist.
 | `RELEASES_KEY` | Deploy key with write access to rock-releases |
 | `UPDATER_KEY` | Deploy key with read access to rock-updater; not needed once that is public |
 
-If an update stops for a human: read the issue, look at the branch `upstream/...`, and either fix the patches as `AGENTS.md` describes, or run
-**Follow upstream** again with "I have read the start-up changes".
+If an update stops for a human: read the issue and the summary of its run, whose file `move` holds the changed patches. Either
+fix the patches on beta as `AGENTS.md` describes, or run **Follow upstream** again with "I have read the start-up changes".
 
 ## Build it yourself
 

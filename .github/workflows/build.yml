@@ -2,7 +2,7 @@
 name: Build
 on:
   push:
-    branches: [main]
+    branches: [beta]
     paths: [patches/**, upstream.env, asset_installer/**]
   workflow_dispatch:
   workflow_call:
