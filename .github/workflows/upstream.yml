@@ -19,7 +19,7 @@ jobs:
     defaults: { run: { shell: bash } }
     outputs: { moved: "${{ steps.look.outputs.moved }}", rev: "${{ steps.look.outputs.rev }}", ai: "${{ steps.git.outputs.ai }}" }
     steps:
-      - run: git config --system --add safe.directory '*'
+      - run: git config --system --add safe.directory '*' && apt-get -qq update && apt-get -qq install -y openssh-client >/dev/null
       - uses: actions/checkout@v7
         with: { path: port, fetch-depth: 0, persist-credentials: false }
       - uses: actions/checkout@v7

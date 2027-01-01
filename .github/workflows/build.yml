@@ -23,7 +23,7 @@ jobs:
     defaults: { run: { shell: bash } }
     outputs: { version: "${{ steps.version.outputs.version }}" }
     steps:
-      - run: git config --system --add safe.directory '*'
+      - run: git config --system --add safe.directory '*' && apt-get -qq update && apt-get -qq install -y openssh-client >/dev/null
       - uses: actions/checkout@v7
         with: { ref: "${{ inputs.ref || github.sha }}", path: port, fetch-depth: 0, persist-credentials: false }
       - uses: actions/checkout@v7
