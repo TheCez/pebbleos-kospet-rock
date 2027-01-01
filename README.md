@@ -57,7 +57,8 @@ Only the differences live here. `upstream.env` names the PebbleOS commit they we
 - Nothing new for the Rock upstream: no build, and no update in the app. Versions are PebbleOS's own
   (`4.48.0`) and our maintenance number: `4.48.0.001`. That one starts again with each new PebbleOS version, and only goes up when the firmware changes.
 - Two branches: **beta** has the newest patches, **main** those tried on a watch. Automatic updates go onto beta and come out as a beta build.
-- After trying it on a watch, run **Actions → Release**: it merges beta into main and makes that build the latest. Own changes go onto beta too.
+- After trying it on a watch, run [**Release** in rock-releases](https://github.com/TheCez/rock-releases/actions/workflows/release.yml): it makes that build the latest. This repository merges it into
+  main by itself, within a day. Own changes go onto beta too.
 
 A check on a computer can't prove that a watch starts. That is why betas exist.
 
