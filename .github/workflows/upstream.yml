@@ -32,7 +32,12 @@ jobs:
           rev="${WANT:-$(git ls-remote "$UPSTREAM_REPO" "refs/heads/$UPSTREAM_BRANCH" | cut -f1)}"
           [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || { echo "not a full commit hash: $rev"; exit 1; }
           echo "rev=$rev" >> "$GITHUB_OUTPUT"
-          [ "$rev" = "$UPSTREAM_REV" ] && echo "Nothing new upstream." >> "$GITHUB_STEP_SUMMARY" || echo "moved=yes" >> "$GITHUB_OUTPUT"
+          [ "$rev" != "$UPSTREAM_REV" ] || { echo "Nothing new upstream." >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          git clone -q --bare --filter=blob:none "$UPSTREAM_REPO" /tmp/up
+          # Documents, tests, and other watches: no reason for an update of the Rock
+          if git -C /tmp/up diff --quiet "$UPSTREAM_REV" "$rev" -- . ':!docs' ':!*.md' ':!.github' ':!samples' ':!**/tests/**' ':!boards/*/**' ':!pebble/apps/normal/boards/**'; then
+            echo "Upstream changed nothing that the Rock uses: no update." >> "$GITHUB_STEP_SUMMARY"
+          else echo "moved=yes" >> "$GITHUB_OUTPUT"; fi
       - id: git
         if: steps.look.outputs.moved
         name: Move the patches with git

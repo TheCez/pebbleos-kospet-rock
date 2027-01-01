@@ -53,6 +53,7 @@ Only the differences live here. `upstream.env` names the PebbleOS commit they we
 - **Checks** (`scripts/check_all.sh`): the port's tests; device order and parents, settings, RAM layout; sizes of firmware, assets and stored
   copy; signature; the installer and switch programs run on an emulated chip.
 - Copilot has no write access and can't release; its patches are checked and built again on a clean machine.
+- Nothing new for the Rock upstream: no build, and no update in the app. The build number only goes up when the firmware changes.
 - Builds come out as **beta**. After trying one on a watch, run **Release** in rock-releases to make it the latest.
 
 A check on a computer can't prove that a watch starts. That is why betas exist.
@@ -85,7 +86,7 @@ The update file is `build/releases/pt_crisp/rock_pt_crisp_update.zip`; other loo
 
 [Core Devices](https://github.com/coredevices) and everyone behind PebbleOS, and Google for opening it. [Gordon Williams](https://www.espruino.com)
 for Espruino and its bootloader. [jeffmer](https://github.com/jeffmer/WatchApps) (display start sequence), [fanoush](https://github.com/fanoush/ds-d6)
-(the Rock's pins and bootloader notes) and Aaron Christophel ([atc1441](https://github.com/atc1441/DaFlasherFiles), DaFlasher), without whom
+(the Rock's pins and bootloader notes) and [atc1441](https://github.com/atc1441/DaFlasherFiles) (DaFlasher), without whom
 this watch would still run only its original firmware. The ports for [Bangle.js 2](https://github.com/deep-gaurav/pebbleos-banglejs2) showed that
 PebbleOS runs on this chip.
 

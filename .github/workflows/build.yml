@@ -3,7 +3,7 @@ name: Build
 on:
   push:
     branches: [main]
-    paths: [patches/**, upstream.env, apply.sh, scripts/**, asset_installer/**, boot/**, .github/workflows/build.yml]
+    paths: [patches/**, upstream.env, asset_installer/**]
   workflow_dispatch:
   workflow_call:
     inputs:
