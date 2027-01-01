@@ -18,3 +18,6 @@ locked pebble/apps/common/system/fw_reset.c
 locked pebble/apps/common/system/reset_keys.c
 keep pebble/apps/normal/boards/rock.conf
 keep boards/rock/Kconfig.defconfig
+# Tests may only grow
+tests pebble/tests/*
+tests tests/*

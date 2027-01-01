@@ -39,6 +39,10 @@ After a conflict: fix the marked files, `git add` them, `git -c core.editor=true
    If upstream now does what our change did, drop our change and say so in the report.
 3. Kconfig: unknown or doubled options stop the build. If upstream renamed an option of `rock.conf`, use the new name with the same meaning.
 4. Refresh, check, guard. Repeat until `CHECK_OK` and `GUARD_OK`.
+   **Tests:** if you changed what our code does or how it hooks into upstream, and no test would fail when that is wrong, add one. New tests go
+   in `pebble/tests/unit`, next to those of the same part, and so into `0003-system.patch`; `scripts/unit_tests.sh` runs them.
+   Show that it works: break the code for a moment, see the test fail, put it back. Only moved lines need no new test. Say in the report
+   which tests you added, or why none was needed. Tests may only grow: the guard refuses a lost line.
 5. Write `build/agent-report.md`: what conflicted, what you changed and why, what to try on the watch. Short.
    Also read the second list of `build/report.md` (kernel, file system, flash, clock), and name each upstream change there that reaches
    the Rock, even if nothing conflicted: what could go wrong on the watch, and how to try exactly that.
