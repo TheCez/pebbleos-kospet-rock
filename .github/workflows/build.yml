@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v7
         with: { ref: "${{ inputs.ref || github.sha }}", path: port, fetch-depth: 0, persist-credentials: false }
       - uses: actions/checkout@v7
-        with: { repository: TheCez/rock-updater, path: rock-updater, persist-credentials: false, ssh-key: "${{ secrets.UPDATER_KEY }}" }
+        with: { repository: TheCez/rock-updater, ref: beta, path: rock-updater, persist-credentials: false, ssh-key: "${{ secrets.UPDATER_KEY }}" }
       - name: PebbleOS with our patches
         run: cd port && ./apply.sh && (cd worktrees/core-build && pip install -q -r requirements.txt) && scripts/setup.sh
       - name: Build and check
@@ -54,5 +54,6 @@ jobs:
           VERSION: "${{ needs.build.outputs.version }}"
         run: |
           . ./upstream.env
+          SHOWN="${VERSION#v}"
           { cat out/sizes.md; echo; echo "Upstream: https://github.com/coredevices/PebbleOS/commit/$UPSTREAM_REV"; echo; echo "Passed the automatic checks. Not tried on a watch yet."; echo; printf '%s\n' "$NOTES"; echo; echo "One file (sc7a20_twist.h) is MPL-2.0, the rest Apache-2.0. For the source code of this build, open an issue in this repository: you get it free of charge."; } > notes.md
-          scripts/publish.sh "pebbleos-$VERSION" "PebbleOS $VERSION" notes.md out/rock_pebbleos_update.zip
+          scripts/publish.sh "pebbleos-$VERSION" "PebbleOS ${SHOWN/-/.}" notes.md out/rock_pebbleos_update.zip

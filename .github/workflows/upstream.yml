@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v7
         with: { ref: beta, path: port, fetch-depth: 0, persist-credentials: false }
       - uses: actions/checkout@v7
-        with: { repository: TheCez/rock-updater, path: rock-updater, persist-credentials: false, ssh-key: "${{ secrets.UPDATER_KEY }}" }
+        with: { repository: TheCez/rock-updater, ref: beta, path: rock-updater, persist-credentials: false, ssh-key: "${{ secrets.UPDATER_KEY }}" }
       - id: look
         name: Is there anything new?
         env: { WANT: "${{ inputs.revision }}" }
@@ -85,7 +85,9 @@ jobs:
         env: { REV: "${{ needs.patch.outputs.rev }}", REVIEWED: "${{ inputs.boot_reviewed }}" }
         run: |
           for f in patches/*.patch; do cp "/tmp/move/$f" "$f"; done
-          sed -i "s/^UPSTREAM_REV=.*/UPSTREAM_REV=$REV/" upstream.env; cmp upstream.env /tmp/move/upstream.env
+          # Only the commit and the version of PebbleOS may be different
+          v="$(sed -n 's/^UPSTREAM_VERSION=//p' /tmp/move/upstream.env)"; [[ "$v" =~ ^v[0-9]+(\.[0-9]+)+$ ]]
+          sed -i "s/^UPSTREAM_REV=.*/UPSTREAM_REV=$REV/; s/^UPSTREAM_VERSION=.*/UPSTREAM_VERSION=$v/" upstream.env; cmp upstream.env /tmp/move/upstream.env
           r=0; python3 scripts/guard.py HEAD patches | tee /tmp/guard.md || r=$?; cat /tmp/guard.md >> "$GITHUB_STEP_SUMMARY"
           [ $r = 0 ] || [ "$REVIEWED" = true ] || { echo "::error::A human must decide: the changes are in this run's file \"move\". To accept them, run Follow upstream again with the start-up box ticked."; exit 1; }
           git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
