@@ -2,6 +2,7 @@
 # Everything that must pass before a build may be released: tests, build, start-up, RAM and size checks, signature.
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
+mkdir -p "$P/build"
 bash "$P/scripts/host_checks.sh"
 if ! bash "$P/scripts/rock_release_all.sh" pt_crisp > "$P/build/release.log" 2>&1 || ! grep -q BUNDLE_OK "$P/build/release.log"; then
   grep -vE '^: &&' "$P/build/release.log" | tail -40 | cut -c1-400
