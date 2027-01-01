@@ -83,5 +83,5 @@ jobs:
         run: |
           . ./upstream.env
           SHOWN="${VERSION#v}"
-          { cat out/sizes.md; echo; echo "Upstream: https://github.com/coredevices/PebbleOS/commit/$UPSTREAM_REV"; echo; echo "Passed the automatic checks. Not tried on a watch yet."; echo; printf '%s\n' "$NOTES"; echo; echo "One file (sc7a20_twist.h) is MPL-2.0, the rest Apache-2.0. For the source code of this build, open an issue in this repository: you get it free of charge."; } > notes.md
+          { cat out/sizes.md; echo; echo "Upstream: https://github.com/coredevices/PebbleOS/commit/$UPSTREAM_REV"; echo; echo "Passed the automatic checks. Not tried on a watch yet."; echo; printf '%s\n' "$NOTES"; echo; echo "One file (sc7a20_twist.h) is MPL-2.0, the rest Apache-2.0. Source code: https://github.com/TheCez/pebbleos-kospet-rock"; } > notes.md
           scripts/publish.sh "pebbleos-$VERSION" "PebbleOS ${SHOWN/-/.}" notes.md out/rock_pebbleos_update.zip
