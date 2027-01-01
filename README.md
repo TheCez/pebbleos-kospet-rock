@@ -1,7 +1,7 @@
 # PebbleOS for the Kospet Rock
 
 Patches, build scripts and an automatic update system that make [PebbleOS](https://github.com/coredevices/PebbleOS) run on the Kospet Rock
-(Hopofit C16, nRF52840), a 240x280 colour touch watch.
+(also named C16, nRF52840), a 240x280 colour touch watch.
 
 > Unofficial. Not made, endorsed or supported by Core Devices, Kospet or Espruino. Pebble and PebbleOS are trademarks of Core Devices LLC; the
 > names only say what this works with. Please don't ask them for support. Flashing can make a watch unusable: at your own risk. Heart rate is
