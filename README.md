@@ -7,7 +7,7 @@ Patches, build scripts and an automatic update system that make [PebbleOS](https
 > names only say what this works with. Please don't ask them for support. Flashing can make a watch unusable: at your own risk. Heart rate is
 > for hobby use, not medical.
 
-**Just want it on your watch?** Get Rock Updater and the builds from [rock-releases](https://github.com/TheCez/rock-releases).
+**[How to install](https://github.com/TheCez/rock-releases#install)**: in the releases repository, with all downloads.
 
 ## What works
 
