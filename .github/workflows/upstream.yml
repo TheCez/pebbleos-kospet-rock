@@ -15,11 +15,15 @@ concurrency: { group: upstream }
 jobs:
   patch:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    container: { image: 'ghcr.io/coredevices/pebbleos-docker:v23' }
+    timeout-minutes: 240
+    container:
+      image: 'ghcr.io/coredevices/pebbleos-docker:v23'
+      volumes: ['/usr/local/lib/android:/host/android', '/usr/share/dotnet:/host/dotnet', '/usr/share/swift:/host/swift'] # GitHub's machine: unused, 20 GB
     defaults: { run: { shell: bash } }
+    env: { ROCK_UNIT_TESTS: 1, CCACHE_DIR: "${{ github.workspace }}/.ccache", CCACHE_MAXSIZE: 2G } # check_all.sh runs the unit tests too
     outputs: { moved: "${{ steps.look.outputs.moved }}", rev: "${{ steps.look.outputs.rev }}", ai: "${{ steps.git.outputs.ai }}" }
     steps:
+      - run: rm -rf /host/*/* && df -h . # room for the unit tests
       - run: git config --system --add safe.directory '*' && apt-get -qq update && apt-get -qq install -y curl openssh-client unzip zlib1g-dev >/dev/null
       - uses: actions/checkout@v7
         with: { ref: beta, path: port, fetch-depth: 0, persist-credentials: false }
@@ -39,6 +43,9 @@ jobs:
           if git -C /tmp/up diff --quiet "$UPSTREAM_REV" "$rev" -- . ':!docs' ':!*.md' ':!.github' ':!samples' ':!**/tests/**' ':!boards/*/**' ':!pebble/apps/normal/boards/**'; then
             echo "Upstream changed nothing that the Rock uses: no update." >> "$GITHUB_STEP_SUMMARY"
           else echo "moved=yes" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.look.outputs.moved
+        uses: actions/cache/restore@v6
+        with: { path: .ccache, key: "ccache-unit-${{ github.run_id }}", restore-keys: ccache-unit- }
       - id: git
         if: steps.look.outputs.moved
         name: Move the patches with git
@@ -56,7 +63,7 @@ jobs:
         with: { node-version: 24 }
       - if: steps.git.outputs.ai
         name: Copilot repairs the patches
-        timeout-minutes: 75
+        timeout-minutes: 120
         env: { COPILOT_GITHUB_TOKEN: "${{ secrets.COPILOT_TOKEN }}" }
         run: |
           [ -n "$COPILOT_GITHUB_TOKEN" ] || { echo "::error::The patches need repair, but the secret COPILOT_TOKEN is missing (README, Automation)."; exit 1; }
