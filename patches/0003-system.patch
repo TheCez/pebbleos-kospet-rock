@@ -1,0 +1,2830 @@
+diff --git a/pebble/apps/common/Kconfig b/pebble/apps/common/Kconfig
+index 8e554f402eb68220398a74e97fbae0357d233eca..92dfae0a1b572e6348a30ef409361a552aa556a5 100644
+--- a/pebble/apps/common/Kconfig
++++ b/pebble/apps/common/Kconfig
+@@ -220,6 +220,22 @@ config RESOURCES_BOARD
+       application) the firmware uses, for boards that share another
+       board's. Empty to use the board's own.
+ 
++# Kospet Rock in Pebble Time 2 mode (Emery on an nRF52840): its apps get less RAM than a Pebble
++# Time 2 gives them. The MPU-aligned 80 KiB app region holds a 29 KiB segment and the 51 KiB
++# AppState with the 200x228 framebuffer (scripts/check_rock_ram_layout.py). Before the platform
++# files, whose defaults would come first otherwise.
++config APP_RAM_4X_SEGMENT_SIZE
++    int
++    default 29696 if BOARD_ROCK && PLATFORM_EMERY
++
++config APP_RAM_4X_RUNTIME_SIZE
++    int
++    default 52224 if BOARD_ROCK && PLATFORM_EMERY
++
++config APP_RAM_3X_SEGMENT_SIZE
++    int
++    default 29696 if BOARD_ROCK && PLATFORM_EMERY
++
+ # The SDK platform, and what follows from it.
+ rsource "../../Kconfig.platform"
+ 
+diff --git a/pebble/apps/common/core/event_loop.c b/pebble/apps/common/core/event_loop.c
+index 205115aaafcc5b504a4933c2f7ea39d4f6af648d..bedd3718fabdf2e852e7f9209e046ecf5688e839 100644
+--- a/pebble/apps/common/core/event_loop.c
++++ b/pebble/apps/common/core/event_loop.c
+@@ -335,11 +335,34 @@ static void back_button_force_quit_handler(struct pbl_work *work) {
+   main_work_call(launcher_force_quit_app, nullptr);
+ }
+ 
++#ifdef CONFIG_BOARD_ROCK
++//! Buttons whose press woke the dark screen: their press and release do nothing else.
++static uint8_t s_wake_only_buttons;
++#endif
++
+ void launcher_handle_button(void *data) {
+   struct button_event e = button_event_unpack(data);
+   ButtonId button_id = e.id;
+   const bool watchface_running = app_manager_is_watchface_running();
+ 
++#ifdef CONFIG_BOARD_ROCK
++  /* LCD, not a memory LCD: with the backlight off nothing is visible, so a button only wakes the
++   * screen (a blind press scrolled menus or, held, opened the launcher; user 2026-11-25). */
++  if (e.down && backlight_is_enabled() && !light_is_on()) {
++    s_wake_only_buttons |= (uint8_t)(1U << button_id);
++#ifdef CONFIG_TOUCH
++    touch_session_arm(TouchSessionArmSource_Button);
++#endif
++    light_button_pressed();
++    return;
++  }
++  if (!e.down && (s_wake_only_buttons & (1U << button_id)) != 0U) {
++    s_wake_only_buttons &= (uint8_t)~(1U << button_id);
++    light_button_released();
++    return;
++  }
++#endif
++
+   // trigger the backlight on any button down event
+   if (e.down) {
+     PBL_ANALYTICS_ADD(button_pressed_count, 1);
+diff --git a/pebble/apps/common/debug/debug_reboot_reason.c b/pebble/apps/common/debug/debug_reboot_reason.c
+index f2650ff091b6c9b6a807512f69133388f6c7d8e4..06d2560b9c69f85749186f4fecf65576fdbf86ce 100644
+--- a/pebble/apps/common/debug/debug_reboot_reason.c
++++ b/pebble/apps/common/debug/debug_reboot_reason.c
+@@ -14,6 +14,11 @@
+ #include <pebble/system/reboot_reason.h>
+ 
+ static RebootReasonCode s_last_reboot_reason_code = RebootReasonCode_Unknown;
++static RebootReason s_last_reboot_reason;
++
++void reboot_reason_get_last(RebootReason *out) {
++  *out = s_last_reboot_reason;
++}
+ 
+ static void prv_collect_reboot_reason(void) {
+   static bool s_counted;
+@@ -37,6 +42,7 @@ void debug_reboot_reason_print(pbl_reset_cause_t reset_causes) {
+     reason = (RebootReason){.code = RebootReasonCode_Watchdog};
+   }
+   s_last_reboot_reason_code = reason.code;
++  s_last_reboot_reason = reason;
+ 
+   // We're out of flash space, scrape a few bytes back!
+   static const char *rebooted_due_to = " rebooted due to ";
+diff --git a/pebble/apps/common/popups/CMakeLists.txt b/pebble/apps/common/popups/CMakeLists.txt
+index cdb821abf81df0130c8607b6c6b185b631d8ef59..9b13241172098e6077ed0f61b7944928d546ab2c 100644
+--- a/pebble/apps/common/popups/CMakeLists.txt
++++ b/pebble/apps/common/popups/CMakeLists.txt
+@@ -5,6 +5,11 @@ if(CONFIG_SHELL_RECOVERY)
+   set(source bluetooth_pairing_ui.c)
+ else()
+   file(GLOB_RECURSE source CONFIGURE_DEPENDS *.c)
++  if(CONFIG_SERVICE_MIC_MANAGER)
++    pbl_filter_sources(source EXCLUDE mic_banner_none.c)
++  else()
++    pbl_filter_sources(source EXCLUDE mic_banner.c)
++  endif()
+ endif()
+ pbl_library()
+ pbl_library_sources(${source})
+diff --git a/pebble/apps/common/popups/mic_banner_none.c b/pebble/apps/common/popups/mic_banner_none.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ed4dbae62b85d42712c9c231e0d336241bc53e5
+--- /dev/null
++++ b/pebble/apps/common/popups/mic_banner_none.c
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++
++/* mic_banner.c for a board without a microphone: the banner never shows. */
++
++#include <pbl/kernel/syscall.h>
++
++#include <pebble/popups/mic_banner.h>
++#include <pebble/process_management/app_manager.h>
++#include <pebble/syscalls.h>
++
++void mic_banner_init(void) {
++}
++
++void mic_banner_handle_process_kill(void) {
++}
++
++int16_t mic_banner_get_obstruction_origin_y(void) {
++  GSize fb_size;
++  app_manager_get_framebuffer_size(&fb_size);
++  return fb_size.h;
++}
++
++bool mic_banner_get_accessory_area(GRect *area_out) {
++  *area_out = GRectZero;
++  return false;
++}
++
++PBL_SYSCALL(bool, sys_mic_banner_get_accessory_area, (OUT, GRect *, area_out)) {
++  return mic_banner_get_accessory_area(area_out);
++}
+diff --git a/pebble/apps/common/services/activity/CMakeLists.txt b/pebble/apps/common/services/activity/CMakeLists.txt
+index 53ab440497a1dbfc4e9936f58863a96e1b34eb8f..398f9d1aeeaa4d2086692b06e71eaf8e08673fc0 100644
+--- a/pebble/apps/common/services/activity/CMakeLists.txt
++++ b/pebble/apps/common/services/activity/CMakeLists.txt
+@@ -4,7 +4,6 @@
+ set(sources
+   activity.c
+   activity_calculators.c
+-  activity_insights.c
+   activity_metrics.c
+   activity_sessions.c
+   health_events.c
+@@ -17,3 +16,5 @@ set(sources
+ )
+ pbl_library()
+ pbl_library_sources(${sources})
++pbl_library_sources_ifdef(CONFIG_SERVICE_ACTIVITY_INSIGHTS activity_insights.c)
++pbl_library_sources_ifdef(CONFIG_SERVICE_ACTIVITY_HR_WEAR_GATE hr_wear_gate.c)
+diff --git a/pebble/apps/common/services/activity/Kconfig b/pebble/apps/common/services/activity/Kconfig
+index 645d13254f1efc7ee66b0095b2341246202d4f79..2debf1dbb138140c9f9f8388b4ec0ceedf440a3d 100644
+--- a/pebble/apps/common/services/activity/Kconfig
++++ b/pebble/apps/common/services/activity/Kconfig
+@@ -10,6 +10,13 @@ config SERVICE_ACTIVITY
+ 
+ if SERVICE_ACTIVITY
+ 
++config SERVICE_ACTIVITY_INSIGHTS
++    bool "Insights"
++    default y
++    help
++      Sleep and activity insight pins and notifications, and the session
++      summaries pushed after walks, runs and workouts.
++
+ config SERVICE_ACTIVITY_BATCH_SAMPLES
+     int "Accel samples batched per algorithm update"
+     default SERVICE_ACCEL_MANAGER_BATCH_SAMPLES
+@@ -19,6 +26,14 @@ config SERVICE_ACTIVITY_BATCH_SAMPLES
+       batching a full epoch minimizes wakeups. Defaults to the accel manager
+       batch size, which is sized for the accelerometer FIFO depth.
+ 
++config SERVICE_ACTIVITY_HR_WEAR_GATE
++    bool "No background heart rate off the wrist"
++    depends on SERVICE_HRM
++    help
++      Stop the scheduled heart rate measurements while the watch is not on
++      a wrist (no skin contact, or no pulse while motionless), until the
++      accelerometer sees it move and a short check finds a wrist again.
++
+ config SERVICE_ACTIVITY_SLEEP_MAX_MINUTE_SCORE
+     int "Sleep minute maximum score"
+     default 330
+diff --git a/pebble/apps/common/services/activity/activity.c b/pebble/apps/common/services/activity/activity.c
+index ad634cc3b49ea1718aa1eed5676a86622ed61920..19d4e46a577671bd7f2c9a65ab7502dad06cc650 100644
+--- a/pebble/apps/common/services/activity/activity.c
++++ b/pebble/apps/common/services/activity/activity.c
+@@ -94,6 +94,10 @@ static uint32_t prv_get_hrm_period_sec(void) {
+ // @param[in] now_ts number of seconds the system has been running (from time_get_uptime_seconds())
+ static void prv_heart_rate_subscription_update(uint32_t now_ts) {
+ #ifdef CONFIG_SERVICE_HRM
++#ifdef CONFIG_SERVICE_ACTIVITY_HR_WEAR_GATE
++  struct hr_wear_gate *wear = &s_activity_state.hr.wear;
++  const bool still = s_activity_state.last_vmc < CONFIG_SERVICE_ACTIVITY_NOT_WORN_MIN_WORN_VMC;
++#endif
+   // If measurement interval is disabled, ensure we're not sampling and skip
+   if (activity_prefs_get_hrm_measurement_interval() == HRMonitoringInterval_Disabled) {
+     if (s_activity_state.hr.currently_sampling) {
+@@ -130,12 +134,22 @@ static void prv_heart_rate_subscription_update(uint32_t now_ts) {
+     if ((turn_off_at <= now_ts) || samples_req_met || early_abort) {
+       should_toggle = true;
+     }
++#ifdef CONFIG_SERVICE_ACTIVITY_HR_WEAR_GATE
++    if (hr_wear_gate_should_stop(wear, now_ts - last_toggled_ts, still)) {
++      should_toggle = true;
++    }
++#endif
+   } else {
+     // If we are not currently sampling, turn on after the configured period
+     const uint32_t turn_on_at = last_toggled_ts + prv_get_hrm_period_sec();
+     if (turn_on_at <= now_ts) {
+       should_toggle = true;
+     }
++#ifdef CONFIG_SERVICE_ACTIVITY_HR_WEAR_GATE
++    if (wear->off) {
++      should_toggle = hr_wear_gate_recheck(wear, now_ts, still);
++    }
++#endif
+   }
+ 
+   if (should_toggle) {
+@@ -151,8 +165,13 @@ static void prv_heart_rate_subscription_update(uint32_t now_ts) {
+     // The z-axis is encoded in the 4 most significant bits of the orientation
+     const uint8_t z_axis = s_activity_state.last_orientation >> 4;
+     const bool watch_is_flat = z_axis == 0 || z_axis == 8;
++#ifdef CONFIG_SERVICE_ACTIVITY_HR_WEAR_GATE
++    const bool likely_off_wrist = false; // the wear gate has already decided
++    (void)watch_is_flat;
++#else
+     const bool likely_off_wrist =
+         watch_is_flat && activity_metrics_prv_is_hrm_offwrist(pbl_realtime());
++#endif
+ 
+     const bool should_be_sampling = !s_activity_state.hr.currently_sampling && !likely_off_wrist;
+     if (!s_activity_state.hr.currently_sampling && likely_off_wrist) {
+@@ -167,6 +186,13 @@ static void prv_heart_rate_subscription_update(uint32_t now_ts) {
+     bool success = sys_hrm_manager_set_update_interval(s_activity_state.hr.hrm_session,
+                                                        desired_interval_sec, 0 /*expire_sec*/);
+     PBL_ASSERTN(success);
++#ifdef CONFIG_SERVICE_ACTIVITY_HR_WEAR_GATE
++    if (should_be_sampling) {
++      hr_wear_gate_start(wear);
++    } else {
++      hr_wear_gate_end(wear, now_ts, still);
++    }
++#endif
+     // Update history
+     s_activity_state.hr.currently_sampling = should_be_sampling;
+     s_activity_state.hr.toggled_sampling_at_ts = now_ts;
+@@ -199,6 +225,11 @@ PBL_T_STATIC void prv_hrm_subscription_cb(PebbleHRMEvent *hrm_event, void *conte
+     // signal (PPG off-wrist detection is far more reliable than the accel-only heuristics).
+     activity_metrics_prv_set_hrm_worn_status(now_utc, hrm_event->bpm.off_wrist);
+ 
++#ifdef CONFIG_SERVICE_ACTIVITY_HR_WEAR_GATE
++    hr_wear_gate_event(&s_activity_state.hr.wear, hrm_event->bpm.off_wrist,
++                       hrm_event->bpm.confidence);
++#endif
++
+     if (hrm_event->bpm.off_wrist) {
+       activity_metrics_prv_set_raw_hr_offwrist(now_utc);
+     } else if (valid_hr_reading) {
+diff --git a/pebble/apps/common/services/activity/hr_wear_gate.c b/pebble/apps/common/services/activity/hr_wear_gate.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..bfff0a351d8cc8922dae1c9251d5094a91c1db1b
+--- /dev/null
++++ b/pebble/apps/common/services/activity/hr_wear_gate.c
+@@ -0,0 +1,59 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#include <pebble/services/activity/hr_wear_gate.h>
++
++#include <pbl/util/math.h>
++
++void hr_wear_gate_start(struct hr_wear_gate *g) {
++  g->off_events = 0U;
++  g->pulse_events = 0U;
++}
++
++void hr_wear_gate_event(struct hr_wear_gate *g, bool off_wrist, uint8_t confidence) {
++  if (off_wrist) {
++    g->off_events = (uint8_t)PBL_MIN(g->off_events + 1U, HR_WEAR_OFF_EVENTS);
++    return;
++  }
++  g->off_events = 0U;
++  if (confidence >= HR_WEAR_PULSE_CONFIDENCE) {
++    g->pulse_events = (uint8_t)PBL_MIN(g->pulse_events + 1U, HR_WEAR_PULSE_EVENTS);
++  }
++}
++
++static bool prv_no_contact(const struct hr_wear_gate *g) {
++  return g->off_events >= HR_WEAR_OFF_EVENTS;
++}
++
++static bool prv_pulse(const struct hr_wear_gate *g) {
++  return g->pulse_events >= HR_WEAR_PULSE_EVENTS;
++}
++
++bool hr_wear_gate_should_stop(const struct hr_wear_gate *g, uint32_t elapsed_s, bool still) {
++  return prv_no_contact(g) || (still && !prv_pulse(g) && elapsed_s >= HR_WEAR_NO_PULSE_S);
++}
++
++void hr_wear_gate_end(struct hr_wear_gate *g, uint32_t now_s, bool still) {
++  const bool was_off = g->off;
++
++  g->checked_at = now_s;
++  if (prv_no_contact(g)) {
++    g->off = true;
++  } else if (prv_pulse(g) || !still) {
++    /* a pulse, or contact on a watch that moves: worn */
++    g->off = false;
++    g->weak_windows = 0U;
++  } else if (was_off || ++g->weak_windows >= HR_WEAR_WEAK_WINDOWS) {
++    g->off = true;
++  }
++
++  if (g->off) {
++    g->weak_windows = 0U;
++    g->recheck_s = was_off ? (uint16_t)PBL_MIN(g->recheck_s * 2U, HR_WEAR_RECHECK_MAX_S)
++                           : HR_WEAR_RECHECK_MIN_S;
++  }
++}
++
++bool hr_wear_gate_recheck(const struct hr_wear_gate *g, uint32_t now_s, bool still) {
++  return (now_s - g->checked_at) >= (still ? HR_WEAR_RECHECK_STILL_S : g->recheck_s);
++}
+diff --git a/pebble/apps/common/services/battery/CMakeLists.txt b/pebble/apps/common/services/battery/CMakeLists.txt
+index b21daf2e83a227151fa6b8cdcdd721c29e802f42..704131532ff4dc85c1b93647fe55f6956dc848ae 100644
+--- a/pebble/apps/common/services/battery/CMakeLists.txt
++++ b/pebble/apps/common/services/battery/CMakeLists.txt
+@@ -1,7 +1,12 @@
+ # SPDX-FileCopyrightText: 2026 Core Devices LLC
+ # SPDX-License-Identifier: Apache-2.0
+ 
+-set(sources battery_charger.c battery_curve.c battery_monitor.c)
++set(sources battery_charger.c battery_monitor.c)
++if(CONFIG_SERVICE_BATTERY_DRAIN_ESTIMATE)
++  list(APPEND sources voltage/battery_drain.c)
++else()
++  list(APPEND sources battery_curve.c)
++endif()
+ if(CONFIG_SERVICE_BATTERY_STATE_STORE)
+   list(APPEND sources battery_state_store.c)
+ endif()
+diff --git a/pebble/apps/common/services/battery/Kconfig b/pebble/apps/common/services/battery/Kconfig
+index 1ab74a0e50e20fce6a02aa0d74334f80383f0e4c..d745b3c79be495ce7d7b37470fd8ff293d4b9a10 100644
+--- a/pebble/apps/common/services/battery/Kconfig
++++ b/pebble/apps/common/services/battery/Kconfig
+@@ -55,6 +55,13 @@ config SERVICE_BATTERY_LOW_POWER_PERCENT
+     help
+       Battery percentage below which the watch enters low power mode.
+ 
++config SERVICE_BATTERY_DRAIN_ESTIMATE
++    bool "Battery life from the measured drain"
++    depends on BATTERY_SOC_VOLTAGE
++    help
++      Estimate the time left from how fast the charge falls in this
++      discharge (or the previous one) instead of a fixed battery life.
++
+ config SERVICE_BATTERY_CAPACITY_HOURS
+     int "Battery life (hours)"
+     range 1 65535
+diff --git a/pebble/apps/common/services/battery/voltage/battery_curve.c b/pebble/apps/common/services/battery/voltage/battery_curve.c
+index 626bb7c03756dd78496d3f778a0e3b1408051faa..2397fb81f3a5be962429b3bcca281de00a57d5fb 100644
+--- a/pebble/apps/common/services/battery/voltage/battery_curve.c
++++ b/pebble/apps/common/services/battery/voltage/battery_curve.c
+@@ -16,6 +16,42 @@ typedef struct VoltagePoint {
+ // When the voltage drops below these (mV), the watch will start heading for standby (after delay)
+ #define BATTERY_CRITICAL_VOLTAGE_CHARGING    3550
+ #define BATTERY_CRITICAL_VOLTAGE_DISCHARGING 3300
++#ifdef CONFIG_BOARD_ROCK
++// Kospet Rock: the manufacturer's curve for this cell, from the stock firmware MOY-NAY5-2.0.3
++// (table at 0x557FC used by FUN_000366bc: 3665 mV = 10 % ... 4160 mV = 100 %, 3607 mV = 5 %,
++// 3300 mV = 0 %; reports/BATTERY.md). The Espruino-derived curve used before read 80 % at 3.95 V
++// where the stock reads 70 %, and put 2 % at 3.38 V, inside the cell's steep knee.
++static VoltagePoint discharge_curve[] = {
++  {0, BATTERY_CRITICAL_VOLTAGE_DISCHARGING},
++  {5, 3607},
++  {10, 3665},
++  {20, 3709},
++  {30, 3757},
++  {40, 3800},
++  {50, 3835},
++  {60, 3870},
++  {70, 3943},
++  {80, 4011},
++  {90, 4070},
++  {100, 4160}
++};
++
++// Charging lifts the terminal voltage ~0.1 V: the discharge curve shifted up.
++static const VoltagePoint charge_curve[] = {
++  {0, BATTERY_CRITICAL_VOLTAGE_CHARGING},
++  {5, 3707},
++  {10, 3765},
++  {20, 3809},
++  {30, 3857},
++  {40, 3900},
++  {50, 3935},
++  {60, 3970},
++  {70, 4043},
++  {80, 4111},
++  {90, 4170},
++  {100, 4250}
++};
++#else
+ // Battery Tables for Silk
+ static VoltagePoint discharge_curve[] = {
+   {0, BATTERY_CRITICAL_VOLTAGE_DISCHARGING},
+@@ -48,6 +84,7 @@ static const VoltagePoint charge_curve[] = {
+   {90, 4175},
+   {100, 4260}
+ };
++#endif
+ 
+ static const uint8_t NUM_DISCHARGE_POINTS = PBL_ARRAY_SIZE(discharge_curve);
+ static const uint8_t NUM_CHARGE_POINTS = PBL_ARRAY_SIZE(charge_curve);
+diff --git a/pebble/apps/common/services/battery/voltage/battery_drain.c b/pebble/apps/common/services/battery/voltage/battery_drain.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..4924d77a2d57e500f24f8205fa2a8f2572b45893
+--- /dev/null
++++ b/pebble/apps/common/services/battery/voltage/battery_drain.c
+@@ -0,0 +1,88 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#include <string.h>
++
++#include <pebble/services/battery/battery_curve.h>
++#include <pebble/services/battery/battery_drain.h>
++#include <pbl/util/math.h>
++
++#define MIN_SPAN_S (2U * 3600U)
++#define MIN_DROP_PCT 3U
++
++void battery_drain_init(BatteryDrain *d) {
++  memset(d, 0, sizeof(*d));
++}
++
++void battery_drain_sample(BatteryDrain *d, uint32_t now_s, uint8_t pct, bool charging) {
++  if (charging) {
++    if (d->rate > 0.0f) {
++      d->prev_rate = d->rate; /* remembered for the next discharge */
++    }
++    d->n = 0U;
++    d->rate = 0.0f;
++    return;
++  }
++  const uint8_t last = (uint8_t)((d->head + BATTERY_DRAIN_POINTS - 1U) % BATTERY_DRAIN_POINTS);
++
++  if (d->n == 0U || now_s - d->t[last] >= BATTERY_DRAIN_STEP_S) {
++    d->t[d->head] = now_s;
++    d->pct[d->head] = pct;
++    d->head = (uint8_t)((d->head + 1U) % BATTERY_DRAIN_POINTS);
++    if (d->n < BATTERY_DRAIN_POINTS) {
++      d->n++;
++    }
++  }
++  /* oldest point of this discharge against now */
++  const uint8_t first = (uint8_t)((d->head + BATTERY_DRAIN_POINTS - d->n) % BATTERY_DRAIN_POINTS);
++  const uint32_t span = now_s - d->t[first];
++
++  if (span >= MIN_SPAN_S && d->pct[first] >= pct + MIN_DROP_PCT) {
++    d->rate = (float)(d->pct[first] - pct) * 3600.0f / (float)span;
++  }
++}
++
++uint32_t battery_drain_hours(const BatteryDrain *d, uint8_t pct, uint8_t reserve_pct,
++                             uint32_t fallback_hours_per_100) {
++  if (pct <= reserve_pct) {
++    return 0U;
++  }
++  const uint32_t left = pct - reserve_pct;
++  const float rate = (d->rate > 0.0f) ? d->rate : d->prev_rate;
++
++  if (rate > 0.0f) {
++    return (uint32_t)((float)left / rate);
++  }
++  return (fallback_hours_per_100 * left) / 100U;
++}
++
++/* The battery service's estimate, from the measured drain (CONFIG_SERVICE_BATTERY_DRAIN_ESTIMATE
++ * replaces battery_curve.c, whose estimate is the fixed CONFIG_SERVICE_BATTERY_CAPACITY_HOURS). */
++static BatteryDrain s_drain;
++
++void battery_curve_drain_sample(uint32_t now_s, uint8_t percent, bool charging) {
++  battery_drain_sample(&s_drain, now_s, percent, charging);
++}
++
++float battery_curve_drain_rate(void) {
++  return (s_drain.rate > 0.0f) ? s_drain.rate : s_drain.prev_rate;
++}
++
++//! Hours before low power mode: the measured drain rate of this discharge (or the last one); the
++//! fixed capacity only before there is one
++uint32_t battery_curve_get_hours_remaining(uint32_t percent_remaining) {
++  return battery_drain_hours(&s_drain, (uint8_t)PBL_MIN(percent_remaining, 100U),
++                             CONFIG_SERVICE_BATTERY_LOW_POWER_PERCENT,
++                             CONFIG_SERVICE_BATTERY_CAPACITY_HOURS);
++}
++
++//! Inverse of battery_curve_get_hours_remaining(), low power reserve included
++uint32_t battery_curve_get_percent_remaining(uint32_t hours) {
++  const float rate = battery_curve_drain_rate();
++
++  if (rate > 0.0f) {
++    return (uint32_t)((float)hours * rate + 0.5f) + CONFIG_SERVICE_BATTERY_LOW_POWER_PERCENT;
++  }
++  return ((hours * 100) / CONFIG_SERVICE_BATTERY_CAPACITY_HOURS) +
++         CONFIG_SERVICE_BATTERY_LOW_POWER_PERCENT;
++}
+diff --git a/pebble/apps/common/services/battery/voltage/battery_state.c b/pebble/apps/common/services/battery/voltage/battery_state.c
+index eeb72599785eaca8cef42e6d4f3e581333e9e83f..9e82f298298b312f1bde06deb32acf808b6b9553 100644
+--- a/pebble/apps/common/services/battery/voltage/battery_state.c
++++ b/pebble/apps/common/services/battery/voltage/battery_state.c
+@@ -25,6 +25,7 @@
+ 
+ #include <pebble/services/battery/battery_charger.h>
+ #include <pebble/services/battery/battery_curve.h>
++#include <pebble/services/battery/battery_drain.h>
+ 
+ PBL_LOG_MODULE_DECLARE(service_battery, CONFIG_SERVICE_BATTERY_LOG_LEVEL);
+ 
+@@ -229,6 +230,13 @@ static void prv_update_state(void *force_update) {
+   }
+ 
+   s_last_battery_state.percent = new_charge_percent;
++#ifdef CONFIG_SERVICE_BATTERY_DRAIN_ESTIMATE
++  if (likely_stable || charging || s_last_battery_state.connection != ConnectionStateDischargingUnplugged) {
++    battery_curve_drain_sample((uint32_t)(pbl_uptime_ticks() / PBL_TICK_HZ),
++                               (uint8_t)pbl_ratio32_to_percent(new_charge_percent),
++                               s_last_battery_state.connection != ConnectionStateDischargingUnplugged);
++  }
++#endif
+ 
+   PBL_LOG_DBG("mV Raw: %" PRIu16 " Ratio: %" PRIu32 " Percent: %" PRIu32,
+               s_last_battery_state.voltage, s_last_battery_state.percent,
+diff --git a/pebble/apps/common/services/bluetooth/bonding.c b/pebble/apps/common/services/bluetooth/bonding.c
+index 5363bfb9ac1ab937ae9d24205d3ffeaf4852df84..d7526ccfab6a4f70d3a89e0dc8b1695e93fc71cb 100644
+--- a/pebble/apps/common/services/bluetooth/bonding.c
++++ b/pebble/apps/common/services/bluetooth/bonding.c
+@@ -24,7 +24,13 @@ PBL_LOG_MODULE_DECLARE(service_bluetooth, CONFIG_SERVICE_BLUETOOTH_LOG_LEVEL);
+ static int prv_get_prf_pairing(struct pbl_bt_bond_keys *keys, char *name) {
+   memset(keys, 0, sizeof(*keys));
+ 
++#if defined(CONFIG_NIMBLE_STORE_BACKEND_SETTINGS) && \
++    !defined(CONFIG_NIMBLE_STORE_SETTINGS_PRF_MIRROR)
++  // Nothing writes a pairing there
++  return -ENOENT;
++#else
+   return pbl_bt_prf_store_get_pairing(&keys->peer, &keys->our, name);
++#endif
+ }
+ 
+ struct others {
+diff --git a/pebble/apps/common/services/compositor/compositor.c b/pebble/apps/common/services/compositor/compositor.c
+index 1796a3c016f9b528d19197f5383db6f238998691..f037f13daf24526fb62f872dc641d756e5235823 100644
+--- a/pebble/apps/common/services/compositor/compositor.c
++++ b/pebble/apps/common/services/compositor/compositor.c
+@@ -353,6 +353,52 @@ void compositor_render_modal(void) {
+ // Compositor implementation
+ ///////////////////////////////////////////////////////////
+ 
++#ifdef CONFIG_DISPLAY_SITRONIX_ST7789_HALFSTEP_SETTLE
++// Kospet Rock Pebble Time mode: updates are scaled averaged (steady in motion); once they stop for
++// SHARP_MS the same frame is sent again and scaled sharp. It goes through the normal flush, so the
++// framebuffer is never redrawn while the compositor changes it (the driver-side redraw read frames
++// mid-render and showed black ones, 2026-11-18).
++#include <pbl/drivers/display/sitronix_st7789.h>
++#include <pbl/kernel/timer.h>
++
++#define SHARP_MS 250U
++
++static bool prv_should_render(void);
++static void prv_compositor_flush(void);
++
++static struct pbl_timer s_sharp_timer;
++static bool s_sharp_timer_ready;
++static bool s_sharp_in_flight;
++
++static void prv_sharp_redraw(void *unused) {
++  if (!prv_should_render() || s_sharp_in_flight ||
++      !(s_state == CompositorState_App || s_state == CompositorState_AppAndModal ||
++        s_state == CompositorState_Modal)) {
++    return; // a new update will re-arm it
++  }
++  framebuffer_dirty_all(&s_framebuffer);
++  s_sharp_in_flight = true;
++  sitronix_st7789_sharp_next();
++  prv_compositor_flush();
++}
++
++static void prv_sharp_timer(struct pbl_timer *timer) {
++  (void)main_queue_try_call(prv_sharp_redraw, nullptr); // queue full: the next update re-arms
++}
++
++static void prv_sharp_after_update(void) {
++  if (s_sharp_in_flight) {
++    s_sharp_in_flight = false; // the sharp frame itself: nothing more until the next change
++    return;
++  }
++  if (!s_sharp_timer_ready) {
++    pbl_timer_init(&s_sharp_timer, prv_sharp_timer);
++    s_sharp_timer_ready = true;
++  }
++  pbl_timer_start(&s_sharp_timer, PBL_MSEC(SHARP_MS));
++}
++#endif
++
+ static void prv_notify_frozen(void) {
+   if (!s_frozen_callback || compositor_display_update_in_progress()) {
+     return;
+@@ -363,6 +409,9 @@ static void prv_notify_frozen(void) {
+ }
+ 
+ PBL_T_STATIC void prv_handle_display_update_complete(bool success) {
++#ifdef CONFIG_DISPLAY_SITRONIX_ST7789_HALFSTEP_SETTLE
++  prv_sharp_after_update();
++#endif
+   if (!success) {
+     // The rows never reached the panel, so the next app frame must be sent whole
+     s_flush_failed = true;
+@@ -390,6 +439,7 @@ PBL_T_STATIC void prv_handle_display_update_complete(bool success) {
+   prv_notify_frozen();
+ }
+ 
++
+ static void prv_compositor_flush(void) {
+   PBL_ASSERT_TASK(PebbleTask_Main);
+ 
+diff --git a/pebble/apps/common/services/firmware_update/service.c b/pebble/apps/common/services/firmware_update/service.c
+index 6569a2908da34a3dc878485005094fe766535cb4..6ac0bd58192c27e9e4a836702206fb87628ad4b4 100644
+--- a/pebble/apps/common/services/firmware_update/service.c
++++ b/pebble/apps/common/services/firmware_update/service.c
+@@ -148,6 +148,12 @@ static void prv_initialize_completion_status(const struct firmware_update_msg *e
+ #define FIRMWARE_TIMEOUT_MS (1000 * 40)
+ 
+ static FirmwareUpdateStatus prv_firmware_update_start(const struct firmware_update_msg *event) {
++#ifdef CONFIG_BOARD_ROCK
++  /* The Kospet Rock reports a Core Devices hardware platform so the phone app picks matching app
++   * builds; that platform's official firmware would not run on it. Its firmware only comes through
++   * the Nordic DFU bootloader, so updates from the phone are always declined. */
++  return FirmwareUpdateCancelled;
++#endif
+   if (battery_monitor_critical_lockout()) {
+     return FirmwareUpdateCancelled; // Disable firmware updates on low power
+   }
+diff --git a/pebble/apps/common/services/hrm/hrm_manager.c b/pebble/apps/common/services/hrm/hrm_manager.c
+index cc1ef8cb86e5e0cbca814bf40cd16d8655682d02..7da9c1ab9121545dbd7ec345b22a754d2edecaef 100644
+--- a/pebble/apps/common/services/hrm/hrm_manager.c
++++ b/pebble/apps/common/services/hrm/hrm_manager.c
+@@ -4,6 +4,9 @@
+ #include <errno.h>
+ #include <stddef.h>
+ 
++#ifdef CONFIG_SENSOR_PPG_HRS3603
++#include <pbl/drivers/sensor/ppg/hrs3603.h>
++#endif
+ #include <pbl/analytics/analytics.h>
+ #include <pbl/kernel/assert.h>
+ #include <pbl/kernel/compiler.h>
+@@ -165,6 +168,13 @@ static void prv_handle_accel_data(void *data) {
+     uint32_t num_new_samples =
+         sys_accel_manager_get_num_samples(s_manager_state.accel_state, &timestamp_ms, &generation);
+ 
++#ifdef CONFIG_SENSOR_PPG_HRS3603
++    for (uint32_t i = 0; i < num_new_samples; i++) {
++      const AccelRawData *sample = &s_manager_state.accel_manager_buffer[i];
++      hrs3603_accel(sample->x, sample->y, sample->z);
++    }
++#endif
++
+     // Only read as many as we have space to store
+     const size_t MAX_BUFFERED_SAMPLES = PBL_ARRAY_SIZE(s_manager_state.accel_data.data);
+     uint32_t num_samples_to_copy = num_new_samples;
+@@ -303,7 +313,14 @@ static bool prv_sensor_enable(HRMFeature features, bool low_latency) {
+     features = HRMFeature_BPM;
+   }
+ 
+-  if (hrm_ppg_start(features, low_latency) != 0) {
++  const int ret = hrm_ppg_start(features, low_latency);
++  if (ret == -ENOMEM) {
++    // Short of memory, not a broken sensor: retried, and not counted towards giving up
++    PBL_LOG_ERR("HRM: no memory to start");
++    prv_accel_unsubscribe();
++    return false;
++  }
++  if (ret != 0) {
+     // HRM failed to enable, clean up the accel subscription
+     s_manager_state.enable_failure_count++;
+     if (s_manager_state.enable_failure_count >= HRM_MAX_ENABLE_FAILURES) {
+diff --git a/pebble/apps/common/services/hrm/hrm_ppg.c b/pebble/apps/common/services/hrm/hrm_ppg.c
+index 937d70ea7f0744406b2b6039dece724de25490ff..4e2e3c9767f6655e07779571a047631d71842277 100644
+--- a/pebble/apps/common/services/hrm/hrm_ppg.c
++++ b/pebble/apps/common/services/hrm/hrm_ppg.c
+@@ -27,7 +27,11 @@ PBL_LOG_MODULE_DECLARE(service_hrm, CONFIG_SERVICE_HRM_LOG_LEVEL);
+ #define ACCEL_RATE_HZ        (HRM_MANAGER_ACCEL_RATE_MILLIHZ / 1000U)
+ #define BATCH_MS_DEFAULT     3200U
+ #define BATCH_MS_LOW_LATENCY 1000U
+-#define RING_FRAMES          256U
++#ifdef CONFIG_SENSOR_PPG_HRS3603
++#define RING_FRAMES 64U /* 4 s at its 16 Hz; 256 took 7 KiB of a 27 KiB heap */
++#else
++#define RING_FRAMES 256U
++#endif
+ #define PROCESS_CHUNK        8U
+ #define MILLI                1000U
+ #define PICO_EXP             12
+@@ -98,6 +102,7 @@ struct hrm_ppg_ring_frame {
+ static struct {
+   struct pbl_mutex lock;
+   bool running;
++  int last_error;
+   uint32_t generation;
+   bool process_pending;
+   bool process_resumed;
+@@ -654,6 +659,7 @@ int hrm_ppg_start(HRMFeature features, bool low_latency) {
+ 
+   s_ppg.ring = pbl_malloc(RING_FRAMES * sizeof(*s_ppg.ring));
+   if (s_ppg.ring == nullptr) {
++    s_ppg.last_error = -ENOMEM;
+     return -ENOMEM;
+   }
+ 
+@@ -671,10 +677,15 @@ int hrm_ppg_start(HRMFeature features, bool low_latency) {
+     prv_free_ring();
+     PBL_LOG_ERR("Could not start the front end (%d)", ret);
+   }
++  s_ppg.last_error = ret;
+ 
+   return ret;
+ }
+ 
++int hrm_ppg_last_error(void) {
++  return s_ppg.last_error;
++}
++
+ void hrm_ppg_stop(void) {
+   int ret;
+ 
+diff --git a/pebble/apps/common/services/light/Kconfig b/pebble/apps/common/services/light/Kconfig
+index 69df3a1245747d7afa235a67b5b5c970b2cdd946..01135d07e00d75013174b27798057f72dd17a484 100644
+--- a/pebble/apps/common/services/light/Kconfig
++++ b/pebble/apps/common/services/light/Kconfig
+@@ -8,6 +8,13 @@ config SERVICE_LIGHT
+ 
+ if SERVICE_LIGHT
+ 
++config SERVICE_LIGHT_DISPLAY_SLEEP
++    bool "Display sleeps with the backlight"
++    depends on DISPLAY
++    help
++      Turn the display off while the backlight is off and on with it, for
++      transmissive LCDs that show nothing unlit.
++
+ config SERVICE_LIGHT_BACKLIGHT_ON_PERCENT
+     int "Backlight hardware ceiling (%)"
+     range 1 100
+diff --git a/pebble/apps/common/services/light/service.c b/pebble/apps/common/services/light/service.c
+index 9bb585adcf32fe748e6a9f29662998c07acdac96..ae1b865a53701e4aa18bbc65a904bf75844ebf04 100644
+--- a/pebble/apps/common/services/light/service.c
++++ b/pebble/apps/common/services/light/service.c
+@@ -3,6 +3,9 @@
+ 
+ #include <pbl/drivers/als.h>
+ #include <pbl/drivers/backlight.h>
++#ifdef CONFIG_SERVICE_LIGHT_DISPLAY_SLEEP
++#include <pbl/drivers/display.h>
++#endif
+ 
+ #include <pebble/services/clock.h>
+ #include <pebble/services/light.h>
+@@ -490,6 +493,12 @@ static void prv_change_brightness(uint8_t new_brightness) {
+ 
+   prv_update_intensity_analytics(scaled_brightness);
+ 
++#ifdef CONFIG_SERVICE_LIGHT_DISPLAY_SLEEP
++  // LCD panel (not a memory LCD): the controller sleeps while the backlight is off
++  if (turning_on) {
++    (void)pbl_display_enable(DISPLAY);
++  }
++#endif
+ #ifdef CONFIG_ALS
+   if (turning_on) {
+     pbl_als_suspend(ALS);
+@@ -504,6 +513,11 @@ static void prv_change_brightness(uint8_t new_brightness) {
+   if (turning_off) {
+     pbl_als_resume(ALS);
+   }
++#endif
++#ifdef CONFIG_SERVICE_LIGHT_DISPLAY_SLEEP
++  if ((s_current_brightness > 0U) && (new_brightness == 0U)) {
++    (void)pbl_display_disable(DISPLAY);
++  }
+ #endif
+   s_current_brightness = new_brightness;
+ 
+diff --git a/pebble/apps/common/services/mfg_info/Kconfig b/pebble/apps/common/services/mfg_info/Kconfig
+index 97aad94e85eb2eb858a69eb40ac5ad2c5ccf023d..cc10cc8a5884f4e573ba6bab919b5b82369c7270 100644
+--- a/pebble/apps/common/services/mfg_info/Kconfig
++++ b/pebble/apps/common/services/mfg_info/Kconfig
+@@ -7,6 +7,10 @@ choice
+     help
+       Watch color reported by the manufacturing info until one is written.
+ 
++config MFG_INFO_COLOR_TIME_BLACK
++    bool "Time Black"
++    depends on PLATFORM_BASALT && BOARD_ROCK
++
+ config MFG_INFO_COLOR_PT2_BLACK_GREY
+     bool "Black/Grey"
+     depends on PLATFORM_EMERY
+diff --git a/pebble/apps/common/services/mfg_info/mfg_info.c b/pebble/apps/common/services/mfg_info/mfg_info.c
+index f7bd9fa77c92629b89c6774d13e026b929dce3fd..7d0def85972df987d934dcf411ca5098efff6157 100644
+--- a/pebble/apps/common/services/mfg_info/mfg_info.c
++++ b/pebble/apps/common/services/mfg_info/mfg_info.c
+@@ -82,6 +82,8 @@ static int prv_read_struct(MfgData *data) {
+     result.color = WATCH_INFO_COLOR_COREDEVICES_P2D_BLACK;
+ #elifdef CONFIG_MFG_INFO_COLOR_P2D_WHITE
+     result.color = WATCH_INFO_COLOR_COREDEVICES_P2D_WHITE;
++#elifdef CONFIG_MFG_INFO_COLOR_TIME_BLACK
++    result.color = WATCH_INFO_COLOR_TIME_BLACK;
+ #else
+     result.color = WATCH_INFO_COLOR_UNKNOWN;
+ #endif
+diff --git a/pebble/apps/common/services/touch/touch.c b/pebble/apps/common/services/touch/touch.c
+index 82f1e42b3e7063975a2999d5c96289fcc5c89b33..efe176e3450a46812a0f1f07fa618ca325447350 100644
+--- a/pebble/apps/common/services/touch/touch.c
++++ b/pebble/apps/common/services/touch/touch.c
+@@ -399,10 +399,40 @@ static uint16_t prv_range_y(void) {
+ }
+ 
+ // Maps a coordinate from the touchscreen's range to the framebuffer's.
+-static int16_t prv_scale(int32_t value, uint16_t range, int16_t fb_range) {
++[[maybe_unused]] static int16_t prv_scale(int32_t value, uint16_t range, int16_t fb_range) {
+   return (int16_t)(value * fb_range / range);
+ }
+ 
++#ifdef CONFIG_DISPLAY_SITRONIX_ST7789
++// The ST7789 driver scales the framebuffer to the panel width minus an inset and centres it
++// vertically (Kospet Rock): map touches through the same drawn area, not the whole panel.
++static int16_t prv_scale_area(int32_t value, int32_t pad, int32_t drawn, int16_t fb_range) {
++  value -= pad;
++  value = PBL_CLAMP(value, 0, drawn - 1);
++  return (int16_t)(value * fb_range / drawn);
++}
++
++static int16_t prv_scale_x(int32_t value) {
++  const int32_t drawn = prv_range_x() - 2 * CONFIG_DISPLAY_SITRONIX_ST7789_INSET;
++  return prv_scale_area(value, CONFIG_DISPLAY_SITRONIX_ST7789_INSET, drawn, PBL_DISPLAY_WIDTH);
++}
++
++static int16_t prv_scale_y(int32_t value) {
++  const int32_t drawn_w = prv_range_x() - 2 * CONFIG_DISPLAY_SITRONIX_ST7789_INSET;
++  const int32_t drawn = PBL_MIN((int32_t)PBL_DISPLAY_HEIGHT * drawn_w / PBL_DISPLAY_WIDTH,
++                            (int32_t)prv_range_y());
++  return prv_scale_area(value, (prv_range_y() - drawn) / 2, drawn, PBL_DISPLAY_HEIGHT);
++}
++#else
++static int16_t prv_scale_x(int32_t value) {
++  return prv_scale(value, prv_range_x(), PBL_DISPLAY_WIDTH);
++}
++
++static int16_t prv_scale_y(int32_t value) {
++  return prv_scale(value, prv_range_y(), PBL_DISPLAY_HEIGHT);
++}
++#endif
++
+ // Input reports are built by a single driver context, so the pending report needs no lock.
+ static struct {
+   bool has_sample;
+@@ -424,9 +454,9 @@ static void prv_input_cb(const struct pbl_input_event *evt, void *user_data) {
+       break;
+     case PBL_INPUT_EV_ABS:
+       if (evt->code == PBL_INPUT_ABS_X) {
+-        s_report.x = prv_scale(evt->value, prv_range_x(), PBL_DISPLAY_WIDTH);
++        s_report.x = prv_scale_x(evt->value);
+       } else if (evt->code == PBL_INPUT_ABS_Y) {
+-        s_report.y = prv_scale(evt->value, prv_range_y(), PBL_DISPLAY_HEIGHT);
++        s_report.y = prv_scale_y(evt->value);
+       } else {
+         return;
+       }
+diff --git a/pebble/apps/common/services/vibe_pattern/service.c b/pebble/apps/common/services/vibe_pattern/service.c
+index 5fb6b9504938c3b88bfea3c6407d5868383c85dd..69ccc863b0f6f811302dda761895a4bbfc51758a 100644
+--- a/pebble/apps/common/services/vibe_pattern/service.c
++++ b/pebble/apps/common/services/vibe_pattern/service.c
+@@ -554,6 +554,10 @@ PBL_SYSCALL(int32_t, sys_vibe_get_vibe_strength) {
+ 
+ PBL_SYSCALL(bool, sys_vibe_pattern_enqueue_step_raw, (VAL, uint32_t, duration_ms),
+             (VAL, int32_t, strength)) {
++  // Apps may pick their own strength, but not when the user turned their vibrations off
++  if (from_user && s_vibe_strength_default == VIBE_STRENGTH_OFF) {
++    strength = VIBE_STRENGTH_OFF;
++  }
+   return vibe_pattern_enqueue_step_raw(duration_ms, strength);
+ }
+ 
+diff --git a/pebble/apps/common/services/vibes/vibe_intensity.c b/pebble/apps/common/services/vibes/vibe_intensity.c
+index 0cd62ea0709c1b654f6fb2f18928a4aa398cbec3..b0e74149ad998b2511ad9a04f5878ac061a42baf 100644
+--- a/pebble/apps/common/services/vibes/vibe_intensity.c
++++ b/pebble/apps/common/services/vibes/vibe_intensity.c
+@@ -15,6 +15,8 @@ uint8_t get_strength_for_intensity(VibeIntensity intensity) {
+       return 60;
+     case VibeIntensityHigh:
+       return 100;
++    case VibeIntensityOff:
++      return 0;
+     default:
+       return 100;
+   }
+@@ -46,6 +48,9 @@ const char *vibe_intensity_get_string_for_intensity(VibeIntensity intensity) {
+       /// Standard vibration pattern option that has a high intensity
+       return pbl_i18n_noop("Standard - High");
+     }
++    case VibeIntensityOff: {
++      return pbl_i18n_noop("Off");
++    }
+     default: {
+       return nullptr;
+     }
+diff --git a/pebble/apps/common/system/CMakeLists.txt b/pebble/apps/common/system/CMakeLists.txt
+index 1e1fb3d3fa7350370a32862d6abf392ec8b69298..0821ccc0f19b0d21be6e06a6f1e76fd0192d1cd5 100644
+--- a/pebble/apps/common/system/CMakeLists.txt
++++ b/pebble/apps/common/system/CMakeLists.txt
+@@ -9,4 +9,7 @@ endif()
+ if(NOT CONFIG_CONSOLE_IMAGING)
+   pbl_filter_sources(sources EXCLUDE console_imaging.c)
+ endif()
++if(NOT CONFIG_RECOVERY_NORDIC_DFU)
++  pbl_filter_sources(sources EXCLUDE nordic_dfu_service.c)
++endif()
+ pbl_library_sources(${sources})
+diff --git a/pebble/apps/common/system/fault_handling.c b/pebble/apps/common/system/fault_handling.c
+index 6130ec00c820ab8f342fa121a710c953035c74b0..8fc735d274fd91d352c0c2d684beb20682a4d9cd 100644
+--- a/pebble/apps/common/system/fault_handling.c
++++ b/pebble/apps/common/system/fault_handling.c
+@@ -158,8 +158,19 @@ void PBL_NOINLINE app_crashed(void) {
+   __asm volatile("");
+ }
+ 
++static uint32_t s_app_crash_count, s_app_crash_task, s_app_crash_lr;
++
++void app_crash_stats_get(uint32_t *count, uint32_t *task, uint32_t *lr) {
++  *count = s_app_crash_count;
++  *task = s_app_crash_task;
++  *lr = s_app_crash_lr;
++}
++
+ static void prv_kill_user_process(uint32_t stashed_lr) {
+   PebbleTask task = pebble_task_get_current();
++  s_app_crash_count++;
++  s_app_crash_task = (task == PebbleTask_App) ? 1U : (task == PebbleTask_Worker ? 2U : 0U);
++  s_app_crash_lr = stashed_lr;
+   if (task == PebbleTask_App) {
+     app_crashed();
+     app_manager_get_task_context()->safe_to_kill = true;
+diff --git a/pebble/apps/common/system/fw_reset.c b/pebble/apps/common/system/fw_reset.c
+index 682ba424bd8e800dd52673cab6e73e401eacbb01..60695ca1ad04e5f6cd9b4ceecd338938181946b7 100644
+--- a/pebble/apps/common/system/fw_reset.c
++++ b/pebble/apps/common/system/fw_reset.c
+@@ -2,6 +2,7 @@
+ /* SPDX-License-Identifier: Apache-2.0 */
+ 
+ #include <pbl/kernel/compiler.h>
++#include <pbl/kernel/mmio.h>
+ #include <pbl/kernel/reboot.h>
+ #include <pbl/logging/logging.h>
+ #include <pbl/pp/endpoint.h>
+@@ -22,6 +23,12 @@
+ static void prv_reset_into_prf(void) {
+   RebootReason reason = {RebootReasonCode_PrfReset, 0};
+   reboot_reason_set(&reason);
++#ifdef CONFIG_RECOVERY_NORDIC_DFU
++  // No recovery firmware on this board: its Nordic DFU bootloader is the recovery. GPREGRET bit 0
++  // makes it stay in DFU mode after the reset (nRF5 SDK15 BOOTLOADER_DFU_START), so the watch can
++  // always be reflashed over BLE (hardware-verified on the Kospet Rock, 2026-11-16).
++  pbl_writel(0x01U, 0x4000051CU);
++#endif
+   (void)bootbit_set(BOOTBIT_FORCE_PRF);
+   services_set_runlevel(RunLevel_BareMinimum);
+   pbl_reboot();
+diff --git a/pebble/apps/common/system/nordic_dfu_service.c b/pebble/apps/common/system/nordic_dfu_service.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..2538bfe8a4fe4580d451136ce415cedccb160e69
+--- /dev/null
++++ b/pebble/apps/common/system/nordic_dfu_service.c
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++
++/* Lets the updater app of a bonded phone start an update without touching the watch.
++ * Read: CRC of the system resources this firmware runs with (little endian), so that the app knows
++ * whether it has to install others. Write: restart into the Nordic DFU bootloader.
++ * Both need an encrypted link, i.e. a phone that was paired on the watch. */
++
++#include <pbl/bluetooth/gatts.h>
++#include <pbl/kernel/work.h>
++#include <pebble/resource/resource.h>
++#include <pebble/system/fw_reset.h>
++#include <resource/resource_version.auto.h>
++
++#include <host/ble_gatt.h>
++#include <host/ble_uuid.h>
++#include <os/os_mbuf.h>
++
++/* 524f434b-0001-4446-5500-706562626c65 ("ROCK" .. "DFU" .. "pebble"), service and characteristic */
++static const ble_uuid128_t s_uuid = BLE_UUID128_INIT(0x65, 0x6c, 0x62, 0x62, 0x65, 0x70, 0x00, 0x55,
++                                                     0x46, 0x44, 0x01, 0x00, 0x4b, 0x43, 0x4f, 0x52);
++
++static void prv_enter_dfu(void *unused) {
++  fw_reset_into_prf();
++}
++
++static int prv_access(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt,
++                      void *arg) {
++  if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
++    return os_mbuf_append(ctxt->om, &SYSTEM_RESOURCE_VERSION.crc, sizeof(uint32_t))
++               ? BLE_ATT_ERR_INSUFFICIENT_RES
++               : 0;
++  }
++  /* Not from the host's own thread: the restart stops the stack first. */
++  return pbl_sys_work_try_call(prv_enter_dfu, nullptr) ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
++}
++
++static const struct ble_gatt_svc_def s_svc[] = {
++  {
++    .type = BLE_GATT_SVC_TYPE_PRIMARY,
++    .uuid = &s_uuid.u,
++    .characteristics =
++        (const struct ble_gatt_chr_def[]){
++          {
++            .uuid = &s_uuid.u,
++            .access_cb = prv_access,
++            .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_WRITE |
++                     BLE_GATT_CHR_F_WRITE_ENC,
++          },
++          {0},
++        },
++  },
++  {0},
++};
++
++static int prv_add(void) {
++  return pbl_bt_gatts_add(s_svc);
++}
++
++PBL_BT_GATTS_SERVICE_DEFINE(nordic_dfu, 90, prv_add);
+diff --git a/pebble/apps/common/system/reset_keys.c b/pebble/apps/common/system/reset_keys.c
+index b93423da7a3f0e3021348d27828fa16657393f72..a7eab66a804af9566eb78b74aea4026c3f7dec85 100644
+--- a/pebble/apps/common/system/reset_keys.c
++++ b/pebble/apps/common/system/reset_keys.c
+@@ -5,6 +5,7 @@
+ 
+ #include <pbl/input/input.h>
+ #include <pbl/kernel/irq.h>
++#include <pbl/kernel/mmio.h>
+ #include <pbl/kernel/reboot.h>
+ #include <pbl/kernel/timer.h>
+ 
+@@ -39,6 +40,12 @@ static void prv_held(struct pbl_timer *timer) {
+   };
+   reboot_reason_set(&reason);
+ 
++#ifdef CONFIG_RECOVERY_NORDIC_DFU
++  // No PRF: the reset keys force the Nordic DFU bootloader (GPREGRET bit 0), as Espruino's
++  // button recovery does (Kospet Rock: BACK + POWER).
++  pbl_writel(0x01U, 0x4000051CU);
++#endif
++
+   // This back door must work: no orderly shutdown.
+   pbl_reboot_emergency();
+ }
+diff --git a/pebble/apps/normal/Kconfig b/pebble/apps/normal/Kconfig
+index 5ea317f419b0ebe4a0fc49e02431a66f0c7c8072..180d205efec8219c2e23301e0478096c49b37f8c 100644
+--- a/pebble/apps/normal/Kconfig
++++ b/pebble/apps/normal/Kconfig
+@@ -24,6 +24,14 @@ endchoice
+ 
+ menu "Applications"
+ 
++config APP_WORKOUT
++    bool "Workout"
++    default y
++    help
++      The Workout app, its launcher glance and its pin at the top of the
++      launcher during a workout. The workout service stays: activity
++      sessions are still detected and recorded.
++
+ rsource "demo/Kconfig"
+ rsource "watch/Kconfig"
+ 
+diff --git a/pebble/apps/normal/boards/rock.conf b/pebble/apps/normal/boards/rock.conf
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d8769804ecc360adedbe4f8eb3dc5f2351853bb
+--- /dev/null
++++ b/pebble/apps/normal/boards/rock.conf
+@@ -0,0 +1,85 @@
++# Pebble firmware settings for the Kospet Rock board.
++
++# Default SDK platform: Flint, 144x168 black and white (the Rock's 240x280 panel at exactly 5/3).
++# The colour builds pick Emery or Basalt on the command line (scripts/rock_release_all.sh).
++CONFIG_PLATFORM_FLINT=y
++
++CONFIG_WATCHDOG=y
++CONFIG_TOUCH=y
++
++# No ambient light sensor: the backlight comes on with interaction, which the Rock's
++# transmissive LCD needs, and the ambient-sensor setting is hidden.
++CONFIG_ALS=n
++# Log format strings as hashes (as before 2026-12; upstream now sets it per board)
++CONFIG_LOG_HASHED=y
++CONFIG_SERVICE_LIGHT_DISPLAY_SLEEP=y
++# The SoC has no calendar RTC: keep the time and timezone in the retained RAM.
++CONFIG_RTC_RETAINED=y
++CONFIG_SERVICE_CLOCK_TZ_STORAGE_RETAINED=y
++# No microphone or speaker; no UART on the Rock. (Emery and Flint assume a speaker.)
++CONFIG_MIC=n
++CONFIG_SPEAKER=n
++# No JavaScript (Moddable XS) apps: no flash for the engine (Emery enables it)
++CONFIG_MODDABLE_XS=n
++# No microphone: no voice transport (drops the Speex codec, ~flash).
++CONFIG_SERVICE_VOICE_ENDPOINT=n
++# No microphone: no audio endpoint.
++CONFIG_SERVICE_AUDIO_ENDPOINT=n
++CONFIG_CONSOLE=n
++
++
++# LFCLK from the calibrated RC (no 32 kHz crystal): BLE sleep clock accuracy 500 ppm.
++CONFIG_NIMBLE_BLE_LL_SCA=500
++# HRS3603 heart rate (I2C 0x44, devicetree "ppg"), ported from the Rock's Espruino build (user
++# request 2026-11-18); the front end and its estimator backend default on with the node.
++CONFIG_SENSOR_PPG=y
++# Flash budget (the app must end below 0xF5000, the Espruino bootloader's data pages): drop what
++# the Rock has no hardware for or that only serves developers/telemetry (2026-11-18, for HRM)
++CONFIG_ANALYTICS=n
++CONFIG_SERVICE_LOG_DUMP_ENDPOINT=n
++CONFIG_LOG_BACKEND_FLASH=n
++CONFIG_SERVICE_APP_LOG_ENDPOINT=n
++CONFIG_SERVICE_APP_LOG_ENDPOINT_PP=n
++# No coredump partition on the Rock: the flash backend has nowhere to keep a dump
++CONFIG_COREDUMP=n
++# No log output on the Rock (no UART, no flash log): keep only error messages, which also
++# frees flash for the image limit
++CONFIG_DEFAULT_LOG_LEVEL_ERROR=y
++# Battery (reports/BATTERY.md): low-power mode at 5 % = 3.607 V on the stock curve, where the stock
++# firmware powers off; 2 % sat in the cell's steep knee and load sag ended the watch first. The
++# hours figure is only the fallback until the drain rate is measured: conservative.
++CONFIG_SERVICE_BATTERY_LOW_POWER_PERCENT=5
++CONFIG_SERVICE_BATTERY_CAPACITY_HOURS=72
++# Flash budget: developer endpoints the Rock cannot use (no coredump store, no debug port)
++CONFIG_SERVICE_GET_BYTES=n
++CONFIG_DEBUGGER_AWARE=n
++CONFIG_SERVICE_BATTERY_DRAIN_ESTIMATE=y
++# Flash budget after the 2026-12 upstream rebase: what the Rock cannot use. No recovery firmware
++# (the Espruino DFU bootloader instead): no bonding mirror (1.5 KB; it would also keep the phone's
++# name while it is away) or PRF installs. (The PRF store itself stays: it holds the root keys.)
++CONFIG_NIMBLE_STORE_SETTINGS_PRF_MIRROR=n
++CONFIG_BT_PRF_STORE=y
++# Another address than the Rock's Espruino, whose pairing otherwise replaces this one on the phone
++CONFIG_NIMBLE_ID_ADDR_NRF5X_SECOND=y
++CONFIG_SERVICE_PRF_UPDATE_INSTALL=n
++# Resources are provisioned through Espruino, not the imaging endpoint; no debug shell for names.
++CONFIG_SERVICE_IMAGING_ENDPOINT=n
++CONFIG_DEVICE_NAMES=n
++# A watch is a peripheral: no scanning or central role in the controller and host.
++CONFIG_NIMBLE_BLE_ROLE_CENTRAL=n
++CONFIG_NIMBLE_BLE_ROLE_OBSERVER=n
++# Off with the central role, but it asks the phone for its name (Bluetooth settings)
++CONFIG_NIMBLE_BLE_GATT_READ_UUID=y
++# Flash budget, for the line above: what no phone uses with this watch
++CONFIG_NIMBLE_BLE_ATT_SVR_SIGNED_WRITE=0
++CONFIG_NIMBLE_BLE_ATT_SVR_READ_MULT=n
++CONFIG_NIMBLE_BLE_HCI_VS=n
++CONFIG_NIMBLE_BLE_LL_HCI_VS=n
++# Flash budget (user choice 2026-12-30: workout and extras rather than weather or heart rate)
++CONFIG_APP_WORKOUT=n
++CONFIG_SERVICE_ACTIVITY_INSIGHTS=n
++# Battery (2026-12-30): no scheduled heart rate off the wrist; an idle phone link every ~0.6 s
++# instead of ~0.3 s (transfers still switch to the fast interval).
++CONFIG_SERVICE_ACTIVITY_HR_WEAR_GATE=y
++CONFIG_BT_RESPONSE_TIME_MAX_INTERVAL_MIN_MS=90
++CONFIG_BT_RESPONSE_TIME_MAX_INTERVAL_MAX_MS=120
+diff --git a/pebble/apps/normal/boards/rock.overlay b/pebble/apps/normal/boards/rock.overlay
+new file mode 100644
+index 0000000000000000000000000000000000000000..f8a551fe09f0551f634e1e775b5db91bdfbd4364
+--- /dev/null
++++ b/pebble/apps/normal/boards/rock.overlay
+@@ -0,0 +1,18 @@
++// SPDX-FileCopyrightText: 2026 Kospet Rock port contributors
++// SPDX-License-Identifier: Apache-2.0
++
++/ {
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		/* Same place and layout as before the 2026-12 upstream rebase: the time survives the
++		 * update. The SoftDevice is never enabled (NimBLE), so its RAM is free. */
++		retained_ram: nvram@20000000 {
++			compatible = "coredevices,bootloader-retained", "nvmem-rmem";
++			reg = <0x20000000 0x100>;
++			no-map;
++		};
++	};
++};
+diff --git a/pebble/apps/normal/boards/rock.roles.yml b/pebble/apps/normal/boards/rock.roles.yml
+new file mode 100644
+index 0000000000000000000000000000000000000000..e815fe9c2653c78036f27dce4f4303d4eafcb702
+--- /dev/null
++++ b/pebble/apps/normal/boards/rock.roles.yml
+@@ -0,0 +1,8 @@
++# SPDX-FileCopyrightText: 2026 Kospet Rock port contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# The SoC has no calendar RTC: keep the time in the retained registers
++rtc:
++  symbol: RETAINED_RTC
++  include: pbl/drivers/rtc/retained.h
++retained: retained_ram
+diff --git a/pebble/apps/normal/resources/rock_basalt/resource_map.json b/pebble/apps/normal/resources/rock_basalt/resource_map.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..69093b35b4a2d07a824e88943381f3459cf406c4
+--- /dev/null
++++ b/pebble/apps/normal/resources/rock_basalt/resource_map.json
+@@ -0,0 +1,624 @@
++{
++  "comments": "Kospet Rock, Pebble Time mode (Basalt, 144x168 colour): the upstream qemu_basalt map, then what the Rock's firmware features (health, heart rate, quiet time, weather, app glances) need that it lacks, from the Pebble Time (snowy) map.",
++  "media": [
++    {
++      "type": "pdc",
++      "name": "VOICE_MICROPHONE_LARGE",
++      "file": "snowy/images/Pebble_80x80_Microphone.svg",
++      "builtin": true,
++      "_comment": [
++        "Built into firmware to ensure that voice API memory contract is not violated",
++        "Ensure that if this is moved to resources, images are allocated up front when",
++        "a dictation session is started"
++      ]
++    },
++    {
++      "type": "raw",
++      "name": "NO_EVENTS_LARGE",
++      "file": "snowy/images/Pebble_80x80_No_events.pdc"
++    },
++    {
++      "type": "raw",
++      "name": "ALARM_CLOCK_LARGE",
++      "file": "snowy/images/animated_pdcs/Pebble_80x80_Alarm_clock.pdc"
++    },
++    {
++      "type": "pdc",
++      "name": "BATTERY_ICON_CHARGING_LARGE",
++      "file": "snowy/images/Pebble_80x80_Battery_currently_charging.svg",
++      "builtin": true
++    },
++    {
++      "type": "raw",
++      "name": "RESULT_DELETED_LARGE",
++      "file": "snowy/images/animated_pdcs/Pebble_80x80_Deleted.pdc"
++    },
++    {
++      "type": "raw",
++      "name": "RESULT_SHREDDED_LARGE",
++      "file": "snowy/images/animated_pdcs/Pebble_80x80_Result_shredded.pdc"
++    },
++    {
++      "type": "raw",
++      "name": "RESULT_DISMISSED_LARGE",
++      "file": "snowy/images/animated_pdcs/Pebble_80x80_Dismiss.pdc"
++    },
++    {
++      "type": "raw",
++      "name": "GENERIC_CONFIRMATION_LARGE",
++      "file": "snowy/images/animated_pdcs/Pebble_80x80_Generic_confirmation.pdc"
++    },
++    {
++      "type": "raw",
++      "name": "INCOMING_PHONE_CALL_LARGE",
++      "file": "snowy/images/animated_pdcs/Pebble_80x80_Incoming_call.pdc"
++    },
++    {
++      "type": "raw",
++      "name": "RESULT_MUTE_LARGE",
++      "file": "snowy/images/animated_pdcs/Pebble_80x80_Mute.pdc"
++    },
++    {
++      "type": "raw",
++      "name": "RESULT_SENT_LARGE",
++      "file": "snowy/images/animated_pdcs/Pebble_80x80_Sent.pdc"
++    },
++    {
++      "type": "raw",
++      "name": "RESULT_UNMUTE_LARGE",
++      "file": "snowy/images/animated_pdcs/Pebble_80x80_Unmute.pdc"
++    },
++    {
++      "type": "png",
++      "name": "BATTERY_CHARGING_ICON",
++      "file": "snowy/images/battery_charging_icon.png"
++    },
++    {
++      "type": "pbi",
++      "name": "MENU_ICON_TICTOC_WATCH",
++      "file": "base/images/menu_icon_simplicity_watch.png"
++    },
++    {
++      "type": "pbi8",
++      "name": "ACTION_BAR_ICON_CHECK",
++      "file": "base/images/action_bar_icon_check.png",
++      "builtin": false
++    },
++    {
++      "type": "pbi8",
++      "name": "ACTION_BAR_ICON_UP",
++      "file": "base/images/action_bar_icon_up.png",
++      "builtin": false
++    },
++    {
++      "type": "pbi8",
++      "name": "ACTION_BAR_ICON_DOWN",
++      "file": "base/images/action_bar_icon_down.png",
++      "builtin": false
++    },
++    {
++      "type": "pdc",
++      "name": "GENERIC_WARNING_TINY",
++      "file": "base/images/Pebble_25x25_Generic_warning.svg",
++      "builtin": false
++    },
++    {
++      "type": "pdc",
++      "name": "CHECK_INTERNET_CONNECTION_LARGE",
++      "file": "base/images/Pebble_80x80_Check_internet_connection.svg",
++      "builtin": false
++    },
++    {
++      "type": "pdc",
++      "name": "GENERIC_WARNING_LARGE",
++      "file": "base/images/Pebble_80x80_Generic_warning.svg",
++      "builtin": false
++    },
++    {
++      "type": "pdc",
++      "name": "WATCH_DISCONNECTED_LARGE",
++      "file": "base/images/Pebble_80x80_Watch_disconnected.svg",
++      "builtin": false
++    },
++    {
++      "type": "png",
++      "name": "HEALTH_ICON_MOON",
++      "file": "snowy/images/health_icon_moon.png"
++    },
++    {
++      "type": "png",
++      "name": "HEALTH_ICON_ROTATED_MOON",
++      "file": "snowy/images/health_icon_rotated_moon.png"
++    },
++    {
++      "type": "pbi",
++      "name": "SYSTEM_FCC_MARK",
++      "file": "snowy/images/system_fcc_mark.png"
++    },
++    {
++      "type": "pbi",
++      "name": "SYSTEM_KCC_MARK",
++      "file": "snowy/images/system_kcc_mark.png"
++    },
++    {
++      "type": "pbi",
++      "name": "SYSTEM_CE_MARK",
++      "file": "snowy/images/system_ce_mark.png"
++    },
++    {
++      "type": "pbi",
++      "name": "SYSTEM_WEEE_MARK",
++      "file": "snowy/images/system_weee_mark.png"
++    },
++    {
++      "type": "pbi",
++      "name": "SYSTEM_UKCA_MARK",
++      "file": "snowy/images/system_ukca_mark.png"
++    },
++    {
++      "type": "pbi",
++      "name": "SYSTEM_R_MARK",
++      "file": "snowy/images/system_r_mark.png"
++    },
++    {
++      "type": "pbi",
++      "name": "SYSTEM_T_MARK",
++      "file": "snowy/images/system_t_mark.png"
++    },
++    {
++      "type": "pbi",
++      "name": "SYSTEM_AUS_RCM_MARK",
++      "file": "silk/images/system_aus_rcm_mark.png"
++    },
++    {
++      "type": "pbi",
++      "name": "SYSTEM_NOM_NYCE_MARK",
++      "file": "silk/images/system_nom_nyce_mark.png"
++    },
++    {
++      "type": "pdc",
++      "name": "EMOJI_BIG_OPEN_SMILE_LARGE",
++      "file": "snowy/images/Pebble_80x80_Emoji_big_open_smile.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "EMOJI_BIG_SMILE_LARGE",
++      "file": "snowy/images/Pebble_80x80_Emoji_big_smile.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "EMOJI_HEART_LARGE",
++      "file": "snowy/images/Pebble_80x80_Emoji_heart.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "EMOJI_KISSING_WITH_HEART_LARGE",
++      "file": "snowy/images/Pebble_80x80_Emoji_kissing_with_heart.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "EMOJI_LAUGHING_WITH_TEARS_LARGE",
++      "file": "snowy/images/Pebble_80x80_Emoji_laughing_with_tears.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "EMOJI_SAD_LARGE",
++      "file": "snowy/images/Pebble_80x80_Emoji_sad.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "EMOJI_SMILING_BLUSH_LARGE",
++      "file": "snowy/images/Pebble_80x80_Emoji_smiling_blush.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "EMOJI_SMILING_HEARTS_LARGE",
++      "file": "snowy/images/Pebble_80x80_Emoji_smiling_hearts.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "EMOJI_SMILING_WITH_TEETH_LARGE",
++      "file": "snowy/images/Pebble_80x80_Emoji_smiling_with_teeth.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "EMOJI_THUMBS_UP_LARGE",
++      "file": "snowy/images/Pebble_80x80_Emoji_thumbs_up.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "EMOJI_WINK_LARGE",
++      "file": "snowy/images/Pebble_80x80_Emoji_wink.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "EMOJI_WINK_TONGUE_LARGE",
++      "file": "snowy/images/Pebble_80x80_Emoji_wink_tongue.svg"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_REVEILLE",
++      "file": "snowy/vibes/reveille.json"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_HAPTIC_FEEDBACK",
++      "file": "snowy/vibes/haptic_feedback.json"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_NUDGE_NUDGE",
++      "file": "snowy/vibes/nudge_nudge.json"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_PULSE",
++      "file": "snowy/vibes/pulse.json"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_JACKHAMMER",
++      "file": "snowy/vibes/jackhammer.json"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_MARIO",
++      "file": "snowy/vibes/mario.json"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_STANDARD_SHORT_LOW",
++      "file": "snowy/vibes/standard_short_low.json"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_STANDARD_SHORT_HIGH",
++      "file": "snowy/vibes/standard_short_high.json"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_STANDARD_LONG_LOW",
++      "file": "snowy/vibes/standard_long_low.json"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_STANDARD_LONG_HIGH",
++      "file": "snowy/vibes/standard_long_high.json"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_ALARM_LPM",
++      "file": "snowy/vibes/alarm_lpm.json"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_GENTLE",
++      "file": "snowy/vibes/gentle.json"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_DOUBLE_PULSE_MEDIUM",
++      "file": "snowy/vibes/double_pulse_medium.json"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_PEBBLE_MORSE",
++      "file": "snowy/vibes/pebble_morse.json"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_HEARTBEAT",
++      "file": "snowy/vibes/heartbeat.json"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_DOUBLE_TAP",
++      "file": "snowy/vibes/double_tap.json"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_WAVE",
++      "file": "snowy/vibes/wave.json"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_IMPERIAL",
++      "file": "snowy/vibes/imperial.json"
++    },
++    {
++      "type": "png",
++      "name": "SMART_ALARM_ICON_BLACK",
++      "file": "snowy/images/sa_list_icon_black.png"
++    },
++    {
++      "type": "pdc",
++      "name": "SMART_ALARM_TINY",
++      "file": "snowy/images/Pebble_25x25_Smart_alarm.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_AMAZON_TINY",
++      "file": "snowy/images/Pebble_25x25_Amazon.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_AMAZON_SMALL",
++      "file": "snowy/images/Pebble_50x50_Amazon.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_AMAZON_LARGE",
++      "file": "snowy/images/Pebble_80x80_Amazon.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_GOOGLE_MAPS_TINY",
++      "file": "snowy/images/Pebble_25x25_Google_Maps.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_GOOGLE_MAPS_SMALL",
++      "file": "snowy/images/Pebble_50x50_Google_Maps.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_GOOGLE_MAPS_LARGE",
++      "file": "snowy/images/Pebble_80x80_Google_Maps.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_GOOGLE_PHOTOS_TINY",
++      "file": "snowy/images/Pebble_25x25_Google_Photos.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_GOOGLE_PHOTOS_SMALL",
++      "file": "snowy/images/Pebble_50x50_Google_Photos.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_GOOGLE_PHOTOS_LARGE",
++      "file": "snowy/images/Pebble_80x80_Google_Photos.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_IOS_PHOTOS_TINY",
++      "file": "snowy/images/Pebble_25x25_iOS_Photos.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_IOS_PHOTOS_SMALL",
++      "file": "snowy/images/Pebble_50x50_iOS_Photos.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_IOS_PHOTOS_LARGE",
++      "file": "snowy/images/Pebble_80x80_iOS_Photos.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_LINKEDIN_TINY",
++      "file": "snowy/images/Pebble_25x25_LinkedIn.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_LINKEDIN_SMALL",
++      "file": "snowy/images/Pebble_50x50_LinkedIn.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_LINKEDIN_LARGE",
++      "file": "snowy/images/Pebble_80x80_LinkedIn.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_SLACK_TINY",
++      "file": "snowy/images/Pebble_25x25_Slack.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_SLACK_SMALL",
++      "file": "snowy/images/Pebble_50x50_Slack.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "NOTIFICATION_SLACK_LARGE",
++      "file": "snowy/images/Pebble_80x80_Slack.svg"
++    },
++    {
++      "type": "png",
++      "name": "HEALTH_APP_SLEEP",
++      "file": "silk/images/health_app_sleep.png"
++    },
++    {
++      "type": "png",
++      "name": "HEALTH_APP_HR",
++      "file": "silk/images/health_app_hr.png"
++    },
++    {
++      "type": "pdc",
++      "name": "HEALTH_APP_CROWN",
++      "file": "silk/images/health_app_crown.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "MENU_ICON_HEALTH",
++      "file": "base/images/menu_icon_health.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "MODAL_CONTRACT_TO_MODAL_SEQUENCE",
++      "file": "snowy/images/modal_contract_to_modal"
++    },
++    {
++      "type": "pdc",
++      "name": "MODAL_CONTRACT_FROM_MODAL_SEQUENCE",
++      "file": "snowy/images/modal_contract_from_modal"
++    },
++    {
++      "type": "pdc",
++      "name": "MODAL_EXPAND_TO_APP_SEQUENCE",
++      "file": "snowy/images/modal_expand_to_app"
++    },
++    {
++      "type": "png",
++      "name": "STRIDE_SHOE_GREEN",
++      "file": "base/images/stride_shoe_green.png"
++    },
++    {
++      "type": "png",
++      "name": "STRIDE_SHOE_GREEN_SMALL",
++      "file": "snowy/images/stride_shoe_green_small.png"
++    },
++    {
++      "type": "png",
++      "name": "STRIDE_SHOE_BLUE",
++      "file": "base/images/stride_shoe_blue.png"
++    },
++    {
++      "type": "png",
++      "name": "STRIDE_SHOE_BLUE_SMALL",
++      "file": "snowy/images/stride_shoe_blue_small.png"
++    },
++    {
++      "type": "font",
++      "name": "AGENCY_FB_36_NUMBERS_AM_PM",
++      "file": "base/pbf/AGENCY_FB_36_NUMBERS_AM_PM.pbf",
++      "characterRegex": "[ 0-9:/.,\u00b0APMHIK\\+\\-\\%]"
++    },
++    {
++      "type": "font",
++      "name": "AGENCY_FB_60_NUMBERS_AM_PM",
++      "file": "base/pbf/AGENCY_FB_60_NUMBERS_AM_PM.pbf",
++      "characterRegex": "[ 0-9:/.,\u00b0APMHIK\\+\\-\\%]"
++    },
++    {
++      "type": "font",
++      "name": "AGENCY_FB_60_THIN_NUMBERS_AM_PM",
++      "file": "base/pbf/AGENCY_FB_60_THIN_NUMBERS_AM_PM.pbf",
++      "characterRegex": "[ 0-9:/.,\u00b0APMHIK\\+\\-\\%]"
++    },
++    {
++      "type": "font",
++      "name": "LECO_36_BOLD_NUMBERS",
++      "glyphSubset": "snowy/leco_numbers_subset.json"
++    },
++    {
++      "type": "font",
++      "name": "LECO_38_BOLD_NUMBERS",
++      "glyphSubset": "snowy/leco_numbers_subset.json"
++    },
++    {
++      "type": "font",
++      "name": "LECO_42_NUMBERS",
++      "glyphSubset": "snowy/leco_numbers_subset.json"
++    },
++    {
++      "type": "font",
++      "name": "LECO_60_NUMBERS_AM_PM",
++      "glyphSubset": "snowy/leco_numbers_subset.json"
++    },
++    {
++      "type": "font",
++      "name": "LECO_60_BOLD_NUMBERS_AM_PM",
++      "glyphSubset": "snowy/leco_numbers_subset.json"
++    },
++    {
++      "type": "font",
++      "name": "GOTHIC_14_EMOJI",
++      "file": "snowy/pbf/EMOJI_14.pbf",
++      "glyphSubset": "snowy/emoji_subset.json"
++    },
++    {
++      "type": "font",
++      "name": "GOTHIC_18_EMOJI",
++      "file": "snowy/pbf/EMOJI_18.pbf",
++      "glyphSubset": "snowy/emoji_subset.json"
++    },
++    {
++      "type": "font",
++      "name": "GOTHIC_24_EMOJI",
++      "file": "snowy/pbf/EMOJI_24.pbf",
++      "glyphSubset": "snowy/emoji_subset.json"
++    },
++    {
++      "type": "font",
++      "name": "GOTHIC_28_EMOJI",
++      "file": "snowy/pbf/EMOJI_28.pbf",
++      "glyphSubset": "snowy/emoji_subset.json"
++    },
++    {
++      "type": "pdc",
++      "name": "TIMER_APP_FACE_ICON",
++      "file": "snowy/images/launcher_app_face_timer_icon.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "STOPWATCH_APP_FACE_ICON",
++      "file": "snowy/images/launcher_app_face_stopwatch_icon.svg"
++    },
++    {
++      "type": "png",
++      "name": "ESPN_APP_FACE_ICON",
++      "file": "snowy/images/launcher_app_face_espn_icon.png"
++    },
++    {
++      "type": "pdc",
++      "name": "HEALTH_APP_FACE_ICON",
++      "file": "snowy/images/launcher_app_face_health_icon.svg"
++    },
++    {
++      "type": "pdc",
++      "name": "SEND_TEXT_APP_FACE_ICON",
++      "file": "snowy/images/launcher_app_face_send_text_icon.svg"
++    },
++    {
++      "type": "png",
++      "name": "QUIET_TIME_ACTIVE",
++      "file": "snowy/images/quiet_time_active.png"
++    },
++    {
++      "type": "vibe",
++      "name": "VIBE_SCORE_FLUTTER_PULSE",
++      "file": "snowy/vibes/flutter_pulse.json"
++    },
++    {
++      "type": "png",
++      "name": "STRIDE_HEART",
++      "file": "robert/images/stride_heart.png"
++    },
++    {
++      "type": "font",
++      "name": "AGENCY_FB_46_NUMBERS_AM_PM",
++      "file": "base/pbf/AGENCY_FB_46_NUMBERS_AM_PM.pbf",
++      "characterRegex": "[ 0-9:/.,\u00b0ABPMHIK\\+\\-\\%]"
++    },
++    {
++      "type": "font",
++      "name": "AGENCY_FB_88_NUMBERS_AM_PM",
++      "file": "base/pbf/AGENCY_FB_88_NUMBERS_AM_PM.pbf",
++      "characterRegex": "[ 0-9:/.,\u00b0APMHIK\\+\\-\\%]"
++    },
++    {
++      "type": "font",
++      "name": "AGENCY_FB_88_THIN_NUMBERS_AM_PM",
++      "file": "base/pbf/AGENCY_FB_88_THIN_NUMBERS_AM_PM.pbf",
++      "characterRegex": "[ 0-9:/.,\u00b0APMHIK\\+\\-\\%]"
++    },
++    {
++      "type": "raw",
++      "name": "WX_WEATHER_ICONS_PDC",
++      "file": "base/raw/empty_stub.raw",
++      "_comment": [
++        "Round-only asset (weather_app_layout.c loads it under PBL_ROUND only):",
++        "override with a 0-byte stub on this rect board. Entry merged BY NAME so",
++        "resource ids (incl. the weather app's pinned 492-514) are unchanged."
++      ]
++    },
++    {
++      "type": "png",
++      "name": "STRIDE_SHOE",
++      "file": "silk/images/stride_shoe.png"
++    }
++  ]
++}
+diff --git a/pebble/apps/normal/resources/snowy/vibes/flutter_pulse.json b/pebble/apps/normal/resources/snowy/vibes/flutter_pulse.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..359845df9c0058efc44c99875dc6204e7c6e3873
+--- /dev/null
++++ b/pebble/apps/normal/resources/snowy/vibes/flutter_pulse.json
+@@ -0,0 +1,23 @@
++{
++  "comments": "3 fluttery pulses",
++  "notes": [
++    {
++      "id": "medium_pulse",
++      "vibe_duration_ms": 30,
++      "brake_duration_ms": 18,
++      "strength": 100
++    },
++    {
++      "id": "delay_500",
++      "vibe_duration_ms": 500,
++      "brake_duration_ms": 0,
++      "strength": 0
++    }
++  ],
++  "pattern": [
++    "medium_pulse", "medium_pulse", "medium_pulse", "medium_pulse", "delay_500",
++    "medium_pulse", "medium_pulse", "medium_pulse", "medium_pulse", "delay_500",
++    "medium_pulse", "medium_pulse", "medium_pulse", "medium_pulse", "delay_500"
++  ],
++  "repeat_delay_ms": 1000
++}
+diff --git a/pebble/apps/normal/shell/normal/battery_ui_fsm.c b/pebble/apps/normal/shell/normal/battery_ui_fsm.c
+index 18274ea3cc207d1f92025f3299d63bc1ab7cf701..863464ce2209264dd1747c3518d31ce8fadeb675 100644
+--- a/pebble/apps/normal/shell/normal/battery_ui_fsm.c
++++ b/pebble/apps/normal/shell/normal/battery_ui_fsm.c
+@@ -145,8 +145,10 @@ static void prv_enter_low_power(void *ignored) {
+   watchface_start_low_power();
+   modal_manager_pop_all_below_priority(ModalPriorityAlarm);
+   modal_manager_set_min_priority(ModalPriorityAlarm);
+-  // Override the vibe intensity to Medium in low-power mode
+-  vibes_set_default_vibe_strength(get_strength_for_intensity(VibeIntensityMedium));
++  // Override the vibe intensity to Medium in low-power mode, unless the user turned it off
++  if (vibe_intensity_get() != VibeIntensityOff) {
++    vibes_set_default_vibe_strength(get_strength_for_intensity(VibeIntensityMedium));
++  }
+ }
+ 
+ static void prv_exit_low_power(void) {
+diff --git a/pebble/apps/normal/shell/normal/prefs.c b/pebble/apps/normal/shell/normal/prefs.c
+index b6f096fafc8e33f44fa1904fd9cf3276f24be4ae..67200409567682463d0b883f49d9cc17de265828 100644
+--- a/pebble/apps/normal/shell/normal/prefs.c
++++ b/pebble/apps/normal/shell/normal/prefs.c
+@@ -122,7 +122,12 @@ static bool s_touch_navigation_menu_enabled = true;
+ static bool s_touch_navigation_notifications_enabled = true;
+ 
+ #define PREF_KEY_TOUCH_HAPTICS "touchHapticsEnabled"
++#ifdef CONFIG_BOARD_ROCK
++// The motor is on/off only: the light effects run at full strength
++static bool s_touch_haptics_enabled = false;
++#else
+ static bool s_touch_haptics_enabled = true;
++#endif
+ 
+ #define PREF_KEY_MOTION_SENSITIVITY "motionSensitivity"
+ static uint8_t s_motion_sensitivity = CONFIG_SERVICE_ACCEL_MANAGER_DEFAULT_SENSITIVITY;
+diff --git a/pebble/apps/normal/shell/normal/shell_event_loop.c b/pebble/apps/normal/shell/normal/shell_event_loop.c
+index 0a1c6eda3abd54c90dff4e97387c7a35e35fc6e2..581a1bc6774b7c35eeca44a8d8d00b222845cd41 100644
+--- a/pebble/apps/normal/shell/normal/shell_event_loop.c
++++ b/pebble/apps/normal/shell/normal/shell_event_loop.c
+@@ -142,6 +142,7 @@ static struct pbl_wire_subscriber s_timeline_peek_subscriber = {
+   .fn = prv_timeline_peek_changed,
+ };
+ 
++#ifdef CONFIG_APP_WORKOUT
+ static void prv_workout_changed(void *data, void *context) {
+   // If a workout is ongoing, keep the app at the top of the launcher.
+   // When a workout is stopped it will return to it's normal position after the
+@@ -155,6 +156,7 @@ static struct pbl_wire_subscriber s_workout_subscriber = {
+   .chan = &workout_chan,
+   .fn = prv_workout_changed,
+ };
++#endif
+ 
+ static void prv_dnd_changed(void *data, void *context) {
+   notification_window_handle_dnd_event((bool)(uintptr_t)data);
+@@ -230,7 +232,9 @@ void shell_event_loop_init(void) {
+   pbl_wire_subscribe(&s_calendar_subscriber);
+   pbl_wire_subscribe(&s_timeline_peek_subscriber);
+   pbl_wire_subscribe(&s_blob_db_subscriber);
++#ifdef CONFIG_APP_WORKOUT
+   pbl_wire_subscribe(&s_workout_subscriber);
++#endif
+   pbl_wire_subscribe(&s_dnd_subscriber);
+   pbl_wire_subscribe(&s_comm_session_subscriber);
+   pbl_wire_subscribe(&s_remote_app_info_subscriber);
+diff --git a/pebble/apps/normal/shell/normal/system_app_registry_list.json b/pebble/apps/normal/shell/normal/system_app_registry_list.json
+index c8748e263ae288f45f912b49f18b099f5810ab91..1172f03bf8ef4ddf848f335f0b791d697e6494e8 100644
+--- a/pebble/apps/normal/shell/normal/system_app_registry_list.json
++++ b/pebble/apps/normal/shell/normal/system_app_registry_list.json
+@@ -397,7 +397,10 @@
+       "id": -95,
+       "enum": "WORKOUT",
+       "md_fn": "workout_app_get_info",
+-      "color_argb8": "GColorYellowARGB8"
++      "color_argb8": "GColorYellowARGB8",
++      "ifdefs": [
++        "CONFIG_APP_WORKOUT"
++      ]
+     },
+     {
+       "id": -61,
+@@ -621,7 +624,10 @@
+       "id": -90,
+       "enum": "REMINDERS",
+       "md_fn": "reminder_app_get_info",
+-      "color_argb8": "GColorChromeYellowARGB8"
++      "color_argb8": "GColorChromeYellowARGB8",
++      "ifdefs": [
++        "CONFIG_MIC"
++      ]
+     },
+     {
+       "id": -91,
+diff --git a/pebble/apps/normal/system/CMakeLists.txt b/pebble/apps/normal/system/CMakeLists.txt
+index ecc17034e673ac7eec036a8be5ce0072fb516962..dea62a5ca5549964198fe0a1cb14856a925f1a13 100644
+--- a/pebble/apps/normal/system/CMakeLists.txt
++++ b/pebble/apps/normal/system/CMakeLists.txt
+@@ -13,6 +13,10 @@ else()
+   if(NOT CONFIG_HAPTICS AND NOT CONFIG_SPEAKER)
+     list(FILTER source EXCLUDE REGEX "/settings/vibe_patterns\\.c$")
+   endif()
++  if(NOT CONFIG_APP_WORKOUT)
++    # utils.c stays: the workout service sends its notifications
++    list(FILTER source EXCLUDE REGEX "/workout/[^u][^/]*\\.c$|/launcher/default/app_glance_workout\\.c$")
++  endif()
+   if(NOT CONFIG_SERVICE_WEATHER)
+     list(FILTER source EXCLUDE REGEX "/weather/|/launcher/default/app_glance_weather\\.c$")
+   endif()
+diff --git a/pebble/apps/normal/system/launcher/default/app_glance_service.c b/pebble/apps/normal/system/launcher/default/app_glance_service.c
+index a90b2a0818bb7be71585774276e1a9e2342b7053..0a4677c54eb926ea0016ecf55f5a490297e82f34 100644
+--- a/pebble/apps/normal/system/launcher/default/app_glance_service.c
++++ b/pebble/apps/normal/system/launcher/default/app_glance_service.c
+@@ -14,7 +14,9 @@
+ #ifdef CONFIG_SERVICE_WEATHER
+ #include "app_glance_weather.h"
+ #endif
++#ifdef CONFIG_APP_WORKOUT
+ #include "app_glance_workout.h"
++#endif
+ #include "menu_layer.h"
+ 
+ #include <pbl/kernel/assert.h>
+@@ -252,6 +254,7 @@ static LauncherAppGlance *prv_load_glance_for_node(const AppMenuNode *node,
+            0x55},
+       .constructor = launcher_app_glance_watchfaces_create,
+     },
++#ifdef CONFIG_APP_WORKOUT
+     {
+       // Workout
+       .uuid =
+@@ -259,6 +262,7 @@ static LauncherAppGlance *prv_load_glance_for_node(const AppMenuNode *node,
+            0x3f},
+       .constructor = launcher_app_glance_workout_create,
+     },
++#endif
+   };
+ 
+   LauncherAppGlance *glance = nullptr;
+diff --git a/pebble/apps/normal/system/music.c b/pebble/apps/normal/system/music.c
+index 2724b7a239f533527ba3ac6eb4e350af3be41999..a4c4e6cc01a62472464e71248846069c4d26d62e 100644
+--- a/pebble/apps/normal/system/music.c
++++ b/pebble/apps/normal/system/music.c
+@@ -37,7 +37,9 @@
+ 
+ // Album art needs a colour display with enough RAM for a full-screen 4-bpp cover; only emery and
+ // gabbro qualify. Flint and lower never request it, so their layout stays text-only.
+-#if defined(CONFIG_PLATFORM_EMERY) || defined(CONFIG_PLATFORM_GABBRO)
++// Kospet Rock Pebble Time mode: colour too; the 114 px 4-bit art is ~6.5 KB of kernel heap
++#if defined(CONFIG_PLATFORM_EMERY) || defined(CONFIG_PLATFORM_GABBRO) || \
++    (defined(CONFIG_BOARD_ROCK) && defined(CONFIG_PLATFORM_BASALT))
+ #define MUSIC_ALBUM_ART_SUPPORTED 1
+ #else
+ #define MUSIC_ALBUM_ART_SUPPORTED 0
+diff --git a/pebble/apps/normal/system/settings/bluetooth.c b/pebble/apps/normal/system/settings/bluetooth.c
+index 5185b83cc361d681b94f6753991541163c9730a8..0ffc01a50b7667758f3fe02e84901eb4ea655ddd 100644
+--- a/pebble/apps/normal/system/settings/bluetooth.c
++++ b/pebble/apps/normal/system/settings/bluetooth.c
+@@ -132,11 +132,17 @@ static void prv_add_ble_remote(const struct pbl_bt_bond_info *info, void *contex
+ 
+   StoredRemote *remote = stored_remote_create();
+   remote->ble.identity = info->addr;
+-  prv_copy_device_name_with_fallback(remote,
+-                                     bt_bonding_get_peer_name(&info->addr, name) ? name : nullptr);
+-
+   remote->ble.connected = bt_link_is_connected_to(&info->addr);
+ 
++  // The name is only stored along with a pairing in the PRF store: without one, ask the link.
++  if (!bt_bonding_get_peer_name(&info->addr, name)) {
++    name[0] = '\0';
++    if (remote->ble.connected) {
++      bt_link_copy_peer_name(name, sizeof(name));
++    }
++  }
++  prv_copy_device_name_with_fallback(remote, name);
++
+   add_remote(data, remote);
+ }
+ 
+diff --git a/pebble/apps/normal/system/settings/display.c b/pebble/apps/normal/system/settings/display.c
+index c3e4ffaa364b9dccb0e90a09548c30326dcdfe19..d2da8a27c13706ef78724cd4a8d38a0524f8c465 100644
+--- a/pebble/apps/normal/system/settings/display.c
++++ b/pebble/apps/normal/system/settings/display.c
+@@ -385,6 +385,11 @@ static bool prv_backlight_item_is_visible(uint16_t item) {
+     case SettingsBacklightTimeout:
+       // Always shown, even when the backlight is off.
+       return true;
++#ifdef CONFIG_ALS_SIM
++    case SettingsBacklightAmbientSensor:
++      // No ambient light sensor (e.g. Kospet Rock): the option would do nothing.
++      return false;
++#endif
+ #ifdef CONFIG_TOUCH
+     // The wake-on-touch row is only relevant when global touch is enabled.
+     // It gets hidden dynamically (not just gated at compile time) so users
+diff --git a/pebble/apps/normal/system/settings/system.c b/pebble/apps/normal/system/settings/system.c
+index 94334231c6d75f4321adb3a4e9d3ee15a1fe4ba4..1ed01ec8f521d627d854362a17ebb842b72e8597 100644
+--- a/pebble/apps/normal/system/settings/system.c
++++ b/pebble/apps/normal/system/settings/system.c
+@@ -11,6 +11,20 @@
+ #include <string.h>
+ 
+ #include <pbl/bluetooth/addr.h>
++#ifdef CONFIG_SENSOR_PPG_HRS3603
++#include <pbl/drivers/sensor/ppg/hrs3603.h>
++#include <pbl/kernel/heap.h>
++#include <pbl/kernel/malloc.h>
++#include <pebble/services/hrm/hrm_ppg.h>
++#endif
++#include <pebble/services/battery/battery_curve.h>
++#include <pebble/services/battery/battery_drain.h>
++#ifdef CONFIG_BOARD_ROCK
++//! App/worker crashes since boot (system/fault_handling.c)
++void app_crash_stats_get(uint32_t *count, uint32_t *task, uint32_t *lr);
++#include <rock/rock.h>
++#endif
++
+ #include <pbl/drivers/als.h>
+ #include <pbl/i18n/i18n.h>
+ #include <pbl/kernel/assert.h>
+@@ -53,6 +67,12 @@
+ #include <pebble/ui/option_menu_window.h>
+ #include <pebble/ui/ui.h>
+ #include <resource/resource_ids.auto.h>
++#include <pebble/system/reboot_reason.h>
++#ifdef CONFIG_DISPLAY_SITRONIX_ST7789
++#include <pbl/drivers/display/sitronix_st7789.h>
++#endif
++#include <pebble/services/battery/battery_charger.h>
++#include <pebble/services/battery/battery_state.h>
+ #include <shell/system_app_ids.auto.h>
+ 
+ enum {
+@@ -64,6 +84,15 @@ enum {
+   SystemInformationItemHardware,
+   SystemInformationItemSerial,
+   SystemInformationItemUptime,
++#ifdef CONFIG_SENSOR_PPG_HRS3603
++  SystemInformationItemHeartSensor,
++#endif
++#if defined(CONFIG_BOARD_ROCK) && defined(CONFIG_BATTERY_SOC_VOLTAGE)
++  SystemInformationItemBatteryDrain,
++#ifdef CONFIG_BOARD_ROCK
++  SystemInformationItemPower,
++#endif
++#endif
+   SystemInformationItemLegal,
+   SystemInformationItem_Count,
+ };
+@@ -145,6 +174,15 @@ typedef struct SystemInformationData {
+   char uptime_string[16]; // "xxd xxh xxm xxs"
+   char const *subtitle_text[SystemInformationItem_Count];
+   char language_string[16];
++#ifdef CONFIG_SENSOR_PPG_HRS3603
++  char heart_string[48];
++#endif
++#if defined(CONFIG_BOARD_ROCK) && defined(CONFIG_BATTERY_SOC_VOLTAGE)
++  char drain_string[32];
++#ifdef CONFIG_BOARD_ROCK
++  char power_string[40];
++#endif
++#endif
+ } SystemInformationData;
+ 
+ typedef struct SettingsSystemData {
+@@ -231,6 +269,15 @@ static const char *s_information_titles[SystemInformationItem_Count] = {
+   [SystemInformationItemHardware] = pbl_i18n_noop("Hardware"),
+   [SystemInformationItemSerial] = pbl_i18n_noop("Serial"),
+   [SystemInformationItemUptime] = pbl_i18n_noop("Uptime"),
++#ifdef CONFIG_SENSOR_PPG_HRS3603
++  [SystemInformationItemHeartSensor] = pbl_i18n_noop("Heart sensor"),
++#endif
++#if defined(CONFIG_BOARD_ROCK) && defined(CONFIG_BATTERY_SOC_VOLTAGE)
++  [SystemInformationItemBatteryDrain] = pbl_i18n_noop("Battery drain"),
++#ifdef CONFIG_BOARD_ROCK
++  [SystemInformationItemPower] = "Power",
++#endif
++#endif
+   [SystemInformationItemLegal] = pbl_i18n_noop("Legal")
+ };
+ 
+@@ -307,6 +354,29 @@ static void prv_information_window_push(SettingsSystemData *data) {
+   if (success == false) {
+     info->recovery_version_string[0] = '\0';
+   }
++#ifdef CONFIG_BOARD_ROCK
++  /* The Rock's "recovery" is the DFU bootloader: show the last reboot reason instead,
++   * "r<code> <pc> <lr>" (watchdog: stuck task PC/LR; 16 watchdog, 17 assert, 18 stack overflow,
++   * 19 hard fault, 23 event queue full, 25 out of memory). */
++  {
++    RebootReason r;
++
++    uint32_t crashes, task, lr;
++
++    reboot_reason_get_last(&r);
++    app_crash_stats_get(&crashes, &task, &lr);
++    if (crashes == 0U) {
++      snprintf(info->recovery_version_string, sizeof(info->recovery_version_string),
++               "r%u %08" PRIx32 " %08" PRIx32, (unsigned)r.code, r.watchdog.stuck_task_pc,
++               r.watchdog.stuck_task_lr);
++    } else {
++      /* app crashes since boot: "r<code> a<count><a|w> <lr of the last>" */
++      snprintf(info->recovery_version_string, sizeof(info->recovery_version_string),
++               "r%u a%u%c %08" PRIx32, (unsigned)r.code, (unsigned)(crashes % 1000U),
++               task == 2U ? 'w' : 'a', lr);
++    }
++  }
++#endif
+ 
+   uint32_t boot_version = 0U;
+   (void)boot_version_get(&boot_version);
+@@ -316,8 +386,56 @@ static void prv_information_window_push(SettingsSystemData *data) {
+ 
+   // Ensure OTP strings are null-terminated
+   mfg_info_get_serialnumber(info->serial_string, MFG_SERIAL_NUMBER_SIZE + 1);
++#ifdef CONFIG_BOARD_ROCK
++  /* The Rock has no serial number: show the battery measurement instead (diagnosis). */
++  {
++    const BatteryChargeState st = battery_get_charge_state();
++    /* "3633 25% PC": millivolts, percent, P = plugged, C = charging (13-byte field) */
++    snprintf(info->serial_string, sizeof(info->serial_string), "%u %u%% %c%c",
++              (unsigned)battery_state_get_voltage() % 10000U, (unsigned)st.charge_percent % 1000U,
++              st.is_plugged ? 'P' : '-', st.is_charging ? 'C' : '-');
++  }
++#endif
+   mfg_info_get_hw_version(info->hw_version_string, MFG_HW_VERSION_SIZE + 1);
++#ifdef CONFIG_DISPLAY_SITRONIX_ST7789
++  /* The Rock has no hardware version: show display update time instead, last/worst in ms. */
++  {
++    uint16_t last_ms, max_ms;
++
++    sitronix_st7789_stats(&last_ms, &max_ms);
++    snprintf(info->hw_version_string, sizeof(info->hw_version_string), "%u/%ums",
++              (unsigned)PBL_MIN(last_ms, 999U), (unsigned)PBL_MIN(max_ms, 999U));
++  }
++#endif
+   prv_populate_uptime_string(info);
++#ifdef CONFIG_SENSOR_PPG_HRS3603
++  /* Rock heart-rate validation: F/P/- sampling (FIFO INT / polling / off), measured Hz, DC
++   * register, W = worn, last bpm/confidence */
++  {
++    struct hrs3603_diag d;
++
++    hrs3603_get_diag(&d);
++    const unsigned dhz = (unsigned)(d.fs * 10.0f + 0.5f) % 1000U;
++
++    snprintf(info->heart_string, sizeof(info->heart_string), "%c%u.%u d%u %c %u/%u",
++             d.mode == HRS3603_MODE_FIFO ? 'F' : (d.mode == HRS3603_MODE_POLL ? 'P' : (d.mode == HRS3603_MODE_REST ? 'R' : '-')),
++             dhz / 10U, dhz % 10U, (unsigned)d.dc % 1000U, d.worn ? 'W' : '-',
++             (unsigned)d.bpm % 1000U, (unsigned)d.confidence % 1000U);
++#ifdef CONFIG_SERVICE_HRM
++    if (d.mode == HRS3603_MODE_OFF) {
++      /* the last run, to see why there was no reading: start error, batches, interrupts, contact
++       * (worn above 5000), kernel heap peak/size in KiB, C = on the charger (never measures) */
++      const struct pbl_heap *heap = pbl_malloc_heap();
++
++      snprintf(info->heart_string, sizeof(info->heart_string), "e%d b%u i%u c%u m%u/%u%s",
++               -hrm_ppg_last_error(), (unsigned)d.batches, (unsigned)d.irqs, (unsigned)d.ir,
++               heap->high_water_mark / 1024U,
++               (unsigned)((uintptr_t)heap->end - (uintptr_t)heap->begin) / 1024U,
++               battery_is_usb_connected() ? " C" : "");
++    }
++#endif
++  }
++#endif
+ 
+   snprintf(info->language_string, sizeof(info->language_string), "%s, v%u", pbl_i18n_get_locale(),
+            pbl_i18n_get_version());
+@@ -331,6 +449,36 @@ static void prv_information_window_push(SettingsSystemData *data) {
+   info->subtitle_text[SystemInformationItemBootloader] = info->boot_version_string;
+   info->subtitle_text[SystemInformationItemHardware] = info->hw_version_string;
+   info->subtitle_text[SystemInformationItemSerial] = info->serial_string;
++#ifdef CONFIG_SENSOR_PPG_HRS3603
++  info->subtitle_text[SystemInformationItemHeartSensor] = info->heart_string;
++#endif
++#if defined(CONFIG_BOARD_ROCK) && defined(CONFIG_BATTERY_SOC_VOLTAGE)
++  /* Measured drain of this (or the last) discharge and the full-charge life it implies, for
++   * comparing settings on the watch (needs 2 h and 3 % of discharge). */
++  {
++    const float rate = battery_curve_drain_rate();
++
++    if (rate > 0.0f) {
++      const unsigned r100 = (unsigned)(rate * 100.0f + 0.5f) % 100000U;
++      const unsigned days10 = (unsigned)(1000.0f / rate / 24.0f + 0.5f) % 10000U;
++
++      snprintf(info->drain_string, sizeof(info->drain_string), "%u.%02u%%/h, full %u.%ud", r100 / 100U,
++               r100 % 100U, days10 / 10U, days10 % 10U);
++    } else {
++      snprintf(info->drain_string, sizeof(info->drain_string), "measuring (2 h)");
++    }
++    info->subtitle_text[SystemInformationItemBatteryDrain] = info->drain_string;
++  }
++#ifdef CONFIG_BOARD_ROCK
++  /* since this page was last opened */
++  struct rock_power_stats pwr;
++  rock_power_stats(&pwr);
++  snprintf(info->power_string, sizeof(info->power_string), "CPU %u.%u%% %u/s X%u%% HR%u%%",
++           pwr.cpu_permille / 10U, pwr.cpu_permille % 10U, pwr.wakes_per_s, pwr.hfxo_percent,
++           pwr.hr_percent);
++  info->subtitle_text[SystemInformationItemPower] = info->power_string;
++#endif
++#endif
+   info->subtitle_text[SystemInformationItemUptime] = info->uptime_string;
+   info->subtitle_text[SystemInformationItemLegal] = "repebble.com/terms";
+ 
+diff --git a/pebble/cmake/pebble.cmake b/pebble/cmake/pebble.cmake
+index a86443a3f31b10cf05c5171ed1721f8a55841f55..1fe880d39652b92dc15003457060a97fc719f4a9 100644
+--- a/pebble/cmake/pebble.cmake
++++ b/pebble/cmake/pebble.cmake
+@@ -18,8 +18,8 @@ set(PBL_PLATFORM_NAME ${CONFIG_PLATFORM_NAME})
+ message(STATUS "Platform: ${PBL_PLATFORM_NAME}")
+ 
+ # The oldest SDK whose apps run: 2.x apps are black and white, and
+-# rectangular.
+-if(CONFIG_PLATFORM_COLOR OR CONFIG_PLATFORM_ROUND)
++# rectangular. Basalt (Pebble Time) ran them too.
++if((CONFIG_PLATFORM_COLOR OR CONFIG_PLATFORM_ROUND) AND NOT CONFIG_PLATFORM_BASALT)
+   set(PBL_MIN_SDK_VERSION 3)
+ else()
+   set(PBL_MIN_SDK_VERSION 2)
+diff --git a/pebble/include/pebble/services/activity/activity_insights.h b/pebble/include/pebble/services/activity/activity_insights.h
+index 98be036559f28367ef6ec744c9786d154d856ee2..0c3c48c53e4322014eb0288b0ceeb0fb0c37a457 100644
+--- a/pebble/include/pebble/services/activity/activity_insights.h
++++ b/pebble/include/pebble/services/activity/activity_insights.h
+@@ -116,6 +116,7 @@ typedef struct ActivityInsightMetricHistoryStats {
+  *
+  * Called at midnight rollover. Not thread safe: the caller must hold the activity state mutex.
+  */
++#ifdef CONFIG_SERVICE_ACTIVITY_INSIGHTS
+ void activity_insights_recalculate_stats(void);
+ 
+ /**
+@@ -160,6 +161,14 @@ void activity_insights_process_minute_data(time_t now_utc);
+ void activity_insights_push_activity_session_notification(time_t notif_time,
+                                                           ActivitySession *session, int32_t avg_hr,
+                                                           int32_t *hr_zone_time_s);
++#else
++static inline void activity_insights_recalculate_stats(void) {}
++static inline void activity_insights_init(time_t now_utc) {}
++static inline void activity_insights_process_sleep_data(time_t now_utc) {}
++static inline void activity_insights_process_minute_data(time_t now_utc) {}
++static inline void activity_insights_push_activity_session_notification(
++    time_t notif_time, ActivitySession *session, int32_t avg_hr, int32_t *hr_zone_time_s) {}
++#endif
+ 
+ /**
+  * @brief Push the 3 variants of each summary pin, with a notification for the last one (test
+diff --git a/pebble/include/pebble/services/activity/activity_private.h b/pebble/include/pebble/services/activity/activity_private.h
+index 6830fca32a7dba082556f82d5e02ff6e73649940..6c8943ab7f98d03f03f41b09012cd2b573ea3be3 100644
+--- a/pebble/include/pebble/services/activity/activity_private.h
++++ b/pebble/include/pebble/services/activity/activity_private.h
+@@ -18,6 +18,7 @@
+ #include <pbl/wire/wire.h>
+ 
+ #include <pebble/core/pebble_tasks.h>
++#include <pebble/services/activity/hr_wear_gate.h>
+ #include <pebble/services/data_logging/data_logging_service.h>
+ 
+ /**
+@@ -520,6 +521,10 @@ typedef struct {
+   time_t last_quality_event_utc;
+   /** Last BPM event reported off-wrist. */
+   bool last_quality_was_offwrist;
++#ifdef CONFIG_SERVICE_ACTIVITY_HR_WEAR_GATE
++  /** On-wrist verdict that gates the scheduled measurements. */
++  struct hr_wear_gate wear;
++#endif
+ } ActivityHRSupport;
+ 
+ /** @brief Background SpO2 support state. */
+diff --git a/pebble/include/pebble/services/activity/hr_wear_gate.h b/pebble/include/pebble/services/activity/hr_wear_gate.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6aad50ad974591d3d8f76650d2597ed11b3f9e56
+--- /dev/null
++++ b/pebble/include/pebble/services/activity/hr_wear_gate.h
+@@ -0,0 +1,67 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/**
++ * @file
++ * @brief Decides whether the watch is on a wrist, to stop background heart rate measurements while
++ * it is not.
++ *
++ * Contact alone is not proof: a table under the sensor reflects like skin. So:
++ *  - no contact for a few seconds of a measurement: off the wrist;
++ *  - contact, but no pulse in two measurements in a row while the watch lies motionless: off too;
++ *  - a pulse: on the wrist.
++ *
++ * While off, the LED stays dark until the accelerometer sees movement; then a short measurement
++ * checks again. Checks that fail space out (a watch carried in a bag moves without being worn).
++ * One check an hour runs regardless, so that a wrong verdict cannot last. Plain C, no locking.
++ */
++
++/** Consecutive off-wrist events (about one a second) that end a measurement. */
++#define HR_WEAR_OFF_EVENTS 3U
++/** Readings of at least HR_WEAR_PULSE_CONFIDENCE in a measurement that count as a pulse. */
++#define HR_WEAR_PULSE_EVENTS 5U
++#define HR_WEAR_PULSE_CONFIDENCE 50U
++/** Motionless and no pulse this long into a measurement: end it, in seconds. */
++#define HR_WEAR_NO_PULSE_S 25U
++/** Motionless measurements without a pulse before the watch counts as off. */
++#define HR_WEAR_WEAK_WINDOWS 2U
++/** First and longest wait between checks while the watch moves, in seconds. */
++#define HR_WEAR_RECHECK_MIN_S 60U
++#define HR_WEAR_RECHECK_MAX_S 960U
++/** A check runs this long after the last one even without movement, in seconds. */
++#define HR_WEAR_RECHECK_STILL_S 3600U
++
++struct hr_wear_gate {
++  /** Not on a wrist: no scheduled measurements. */
++  bool off;
++  uint8_t off_events;
++  uint8_t pulse_events;
++  uint8_t weak_windows;
++  /** Wait before the next check, in seconds, and the end of the last one (uptime). */
++  uint16_t recheck_s;
++  uint32_t checked_at;
++};
++
++/** @brief A measurement starts. */
++void hr_wear_gate_start(struct hr_wear_gate *g);
++
++/** @brief A heart rate event of the running measurement. */
++void hr_wear_gate_event(struct hr_wear_gate *g, bool off_wrist, uint8_t confidence);
++
++/**
++ * @brief Whether to end the running measurement now.
++ * @param elapsed_s Seconds since it started.
++ * @param still The watch has not moved in the last minute.
++ */
++bool hr_wear_gate_should_stop(const struct hr_wear_gate *g, uint32_t elapsed_s, bool still);
++
++/** @brief The measurement ended: update the verdict. */
++void hr_wear_gate_end(struct hr_wear_gate *g, uint32_t now_s, bool still);
++
++/** @brief While off: whether to check again now. */
++bool hr_wear_gate_recheck(const struct hr_wear_gate *g, uint32_t now_s, bool still);
+diff --git a/pebble/include/pebble/services/battery/battery_drain.h b/pebble/include/pebble/services/battery/battery_drain.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ce9f615f2f03f869637e444c4a6d96f923026c5
+--- /dev/null
++++ b/pebble/include/pebble/services/battery/battery_drain.h
+@@ -0,0 +1,54 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/**
++ * @brief Battery drain-rate estimator: remaining time from how fast this watch actually
++ * discharges, instead of a fixed "hours per full charge".
++ *
++ * Keeps one (time, percent) point every 30 min of the current discharge (up to 12 h back). The
++ * rate is the drop over that span once it covers at least 2 h and 3 %; until then the rate from
++ * the previous discharge is used, and failing that a fixed fallback. Plain C, host-tested
++ * (scripts/check_battery_drain).
++ */
++
++/** Points kept: 12 h at 30 min. */
++#define BATTERY_DRAIN_POINTS 25U
++#define BATTERY_DRAIN_STEP_S (30U * 60U)
++
++typedef struct {
++  uint32_t t[BATTERY_DRAIN_POINTS]; /**< seconds */
++  uint8_t pct[BATTERY_DRAIN_POINTS];
++  uint8_t n, head;
++  float rate;      /**< %/h of the current discharge, 0: not known yet */
++  float prev_rate; /**< %/h measured in the previous discharge, 0: none */
++} BatteryDrain;
++
++/** Start over (boot). */
++void battery_drain_init(BatteryDrain *d);
++
++/** A sample: @p pct 0..100 at @p now_s; charging or plugged ends the discharge. */
++void battery_drain_sample(BatteryDrain *d, uint32_t now_s, uint8_t pct, bool charging);
++
++/**
++ * Hours until @p pct reaches @p reserve_pct at the measured rate; @p fallback_hours_per_100 (hours
++ * for 100 %) when no rate is known.
++ */
++uint32_t battery_drain_hours(const BatteryDrain *d, uint8_t pct, uint8_t reserve_pct,
++                             uint32_t fallback_hours_per_100);
++
++/**
++ * @brief Feed the battery service's drain-rate estimator: the hours remaining then follow how fast
++ * this watch really discharges instead of CONFIG_SERVICE_BATTERY_CAPACITY_HOURS.
++ * @param now_s Monotonic seconds.
++ * @param percent Charge percent, 0..100.
++ * @param charging Charging or plugged in.
++ */
++void battery_curve_drain_sample(uint32_t now_s, uint8_t percent, bool charging);
++
++/** @brief Measured drain in %/h (current discharge, else the previous one), 0 if not known. */
++float battery_curve_drain_rate(void);
+diff --git a/pebble/include/pebble/services/hrm/hrm_ppg.h b/pebble/include/pebble/services/hrm/hrm_ppg.h
+index 4d417c038265c6c42f90a5905949cb17e065324e..01c8bb52746813e6aedaab6a9e801fbd48863161 100644
+--- a/pebble/include/pebble/services/hrm/hrm_ppg.h
++++ b/pebble/include/pebble/services/hrm/hrm_ppg.h
+@@ -150,6 +150,9 @@ void hrm_ppg_report_wear(bool worn);
+ int hrm_ppg_start(HRMFeature features, bool low_latency);
+ void hrm_ppg_stop(void);
+ bool hrm_ppg_is_running(void);
++
++/** @brief Result of the last @ref hrm_ppg_start, 0 or a negative errno value. */
++int hrm_ppg_last_error(void);
+ void hrm_ppg_set_scene(HRMActivityScene scene);
+ /** @endcond */
+ 
+diff --git a/pebble/include/pebble/services/vibes/vibe_intensity.h b/pebble/include/pebble/services/vibes/vibe_intensity.h
+index b2143c55ab9213ba552e574406c14504a117d80e..d535a2fad6a39a43c387793d05e94e3db167d609 100644
+--- a/pebble/include/pebble/services/vibes/vibe_intensity.h
++++ b/pebble/include/pebble/services/vibes/vibe_intensity.h
+@@ -20,6 +20,8 @@ typedef enum VibeIntensity {
+   VibeIntensityMedium,
+   /** High, full strength. */
+   VibeIntensityHigh,
++  /** No vibrations other than vibe scores. Last: the values are stored and synced. */
++  VibeIntensityOff,
+   /** Number of intensities. */
+   VibeIntensityNum,
+ } VibeIntensity;
+diff --git a/pebble/include/pebble/system/firmware_metadata.h b/pebble/include/pebble/system/firmware_metadata.h
+index 851fd6bbeb388350e00c627e18cc9850b22c2c8e..410db7f9c02a121afc6accd7873cd3d7a67f3487 100644
+--- a/pebble/include/pebble/system/firmware_metadata.h
++++ b/pebble/include/pebble/system/firmware_metadata.h
+@@ -151,7 +151,16 @@ static_assert(sizeof(struct FirmwareMetadata) ==
+  *
+  * @ref FirmwareMetadataPlatformUnknown for boards without an entry.
+  */
+-#ifdef CONFIG_BOARD_ASTERIX
++#if defined(CONFIG_BOARD_ROCK) && defined(CONFIG_PLATFORM_BASALT)
++/* Kospet Rock, Pebble Time mode: the phone app's Pebble Time (Basalt) app builds */
++#define FIRMWARE_METADATA_HW_PLATFORM (FirmwareMetadataPlatformPebbleSnowyDVT)
++#elif defined(CONFIG_BOARD_ROCK) && defined(CONFIG_PLATFORM_COLOR)
++/* Kospet Rock, colour build: the phone app's Pebble Time 2 (Emery) app builds */
++#define FIRMWARE_METADATA_HW_PLATFORM (FirmwareMetadataPlatformPebbleObelixPVT)
++#elif defined(CONFIG_BOARD_ROCK)
++/* Kospet Rock, black-and-white build: Pebble 2 Duo (Flint) app builds */
++#define FIRMWARE_METADATA_HW_PLATFORM (FirmwareMetadataPlatformPebbleAsterix)
++#elifdef CONFIG_BOARD_ASTERIX
+ #define FIRMWARE_METADATA_HW_PLATFORM (FirmwareMetadataPlatformPebbleAsterix)
+ #elifdef CONFIG_BOARD_OBELIX_DVT
+ #define FIRMWARE_METADATA_HW_PLATFORM (FirmwareMetadataPlatformPebbleObelixDVT)
+diff --git a/pebble/include/pebble/system/reboot_reason.h b/pebble/include/pebble/system/reboot_reason.h
+index c71983dcbd5b5eb50323806100efc79724788751..49d554d69ee48b06a61fa0289340076553b0c18a 100644
+--- a/pebble/include/pebble/system/reboot_reason.h
++++ b/pebble/include/pebble/system/reboot_reason.h
+@@ -81,3 +81,6 @@ void reboot_reason_clear(void);
+ uint32_t reboot_get_slot_of_last_launched_app(void);
+ 
+ void reboot_set_slot_of_last_launched_app(uint32_t app_slot);
++
++//! The full reason of the last reboot, as read at boot.
++void reboot_reason_get_last(RebootReason *out);
+diff --git a/pebble/tests/unit/CMakeLists.txt b/pebble/tests/unit/CMakeLists.txt
+index 719f8ecff00cf1acbcbadc708cb6ed0a0a32d245..fc98e93a2b4e90337cc97b30e21f72ade50c4177 100644
+--- a/pebble/tests/unit/CMakeLists.txt
++++ b/pebble/tests/unit/CMakeLists.txt
+@@ -55,6 +55,8 @@ list(APPEND PBL_TEST_DEFINES
+   CONFIG_GRAPHICS_ANIMATION=1
+   CONFIG_GRAPHICS_UI=1
+   CONFIG_GRAPHICS_TEXT_EXTRA_FONTS=4
++  CONFIG_APP_WORKOUT=1
++  CONFIG_SERVICE_ACTIVITY_INSIGHTS=1
+   CONFIG_SERVICE_APP_INBOX_SERVICE=1
+   CONFIG_SERVICE_APP_MESSAGE=1
+   CONFIG_SERVICE_APP_OUTBOX_SERVICE=1
+diff --git a/pebble/tests/unit/services/activity/CMakeLists.txt b/pebble/tests/unit/services/activity/CMakeLists.txt
+index 3303d4882d74bc651976730b87a72754fb8e7d5d..f623e22d1b6c770ebbd493cb84021ebf993dd53b 100644
+--- a/pebble/tests/unit/services/activity/CMakeLists.txt
++++ b/pebble/tests/unit/services/activity/CMakeLists.txt
+@@ -28,6 +28,37 @@ pebble_unit_test(test_activity
+   FUZZ
+ )
+ 
++# The same tests with scheduled heart rate gated on the watch being worn
++pebble_unit_test(test_activity_hr_wear
++  SOURCE test_activity.c
++  MODULES settings time
++  SOURCES
++    pebble/apps/common/applib/health_service.c
++    pebble/apps/common/services/activity/activity.c
++    pebble/apps/common/services/activity/activity_metrics.c
++    pebble/apps/common/services/activity/activity_sessions.c
++    pebble/apps/common/services/activity/activity_calculators.c
++    pebble/apps/common/services/activity/hr_util.c
++    pebble/apps/common/services/activity/hr_wear_gate.c
++    pebble/apps/normal/shell/normal/prefs.c
++    pebble/tests/unit/support/stubs/stubs_system_resource.c
++    pebble/tests/unit/support/fakes/fake_accel_service.c
++    tests/unit/support/fakes/fake_rtc.c
++    pebble/tests/unit/support/fakes/fake_tz_storage.c
++    pebble/apps/common/applib/pbl_std/strftime.c
++    pebble/apps/common/applib/pbl_std/timelocal.c
++  DEFINES
++    CAPABILITY_HAS_HEALTH_TRACKING=1
++    CONFIG_ALS_BITS=12
++    CONFIG_SERVICE_HRM
++    CONFIG_SERVICE_ACTIVITY
++    CONFIG_SERVICE_ACTIVITY_HR_WEAR_GATE
++    CONFIG_SERVICE_ACTIVITY_NOT_WORN_MIN_WORN_VMC=4
++    CONFIG_SERVICE_ACTIVITY_BATCH_SAMPLES=25
++    CONFIG_SERVICE_LIGHT_DARK_THRESHOLD=0
++    CONFIG_SERVICE_ACCEL_MANAGER_DEFAULT_SENSITIVITY=55
++)
++
+ pebble_unit_test(test_activity_insights
+   MODULES settings time rand
+   SOURCES
+diff --git a/pebble/tests/unit/services/activity/test_activity.c b/pebble/tests/unit/services/activity/test_activity.c
+index 5064a2b4d5e96fb96d48047018999d5f69e9b176..f4335f39165af3e9f545b4d8274cdfee691cee83 100644
+--- a/pebble/tests/unit/services/activity/test_activity.c
++++ b/pebble/tests/unit/services/activity/test_activity.c
+@@ -617,10 +617,17 @@ void activity_algorithm_post_process_sleep_sessions(uint16_t num_input_sessions,
+                                                     ActivitySession *sessions) {
+ }
+ 
++static uint16_t s_test_minute_vmc; // movement of each minute
++static bool s_test_minute_resets_hr;
++
+ void activity_algorithm_minute_handler(time_t utc_sec, AlgMinuteRecord *record_out) {
+   s_test_alg_state.last_sleep_utc = utc_sec;
+ 
+   record_out->data.base.orientation = s_test_alg_state.orientation;
++  record_out->data.base.vmc = s_test_minute_vmc;
++  if (s_test_minute_resets_hr) {
++    activity_metrics_prv_reset_hr_stats(); // as the real algorithm does
++  }
+ }
+ 
+ bool activity_algorithm_minute_file_info(bool compact_first, uint32_t *num_records,
+@@ -2595,6 +2602,92 @@ static void prv_advance_time_hr(uint32_t num_sec, uint8_t bpm, int confidence,
+   }
+ }
+ 
++#ifdef CONFIG_SERVICE_ACTIVITY_HR_WEAR_GATE
++// ---------------------------------------------------------------------------------------
++// Seconds the sensor is on over num_sec, with the given readings while it is
++static uint32_t prv_hr_on_time(uint32_t num_sec, uint8_t bpm, int confidence, uint16_t vmc) {
++  const int before = s_num_hrm_callbacks;
++  s_test_minute_vmc = vmc;
++  prv_advance_time_hr(num_sec, bpm, confidence, false /*force_continuous*/);
++  return s_num_hrm_callbacks - before;
++}
++
++// Scheduled heart rate stops off the wrist and comes back with it
++PBL_TEST(activity, hrm_wear_gate) {
++  const uint32_t hour = PBL_SEC_PER_HOUR;
++  uint32_t on;
++
++  activity_start_tracking(false /*test_mode*/);
++  fake_sys_work_callbacks_invoke_pending();
++
++  s_test_minute_resets_hr = true;
++
++  // Worn: every 10 minutes, until 10 good readings; also while perfectly still (asleep)
++  on = prv_hr_on_time(3 * hour, 70, CONF_GOOD, 500);
++  pbl_test_assert(on >= 3 * 5 * 10 && on <= 3 * 6 * 12);
++  on = prv_hr_on_time(3 * hour, 55, CONF_GOOD, 0);
++  pbl_test_assert(on >= 3 * 5 * 10 && on <= 3 * 6 * 12);
++
++  // Taken off and left alone, not flat: one measurement notices, then one short check an hour
++  s_test_alg_state.orientation = 0x22;
++  on = prv_hr_on_time(12 * hour, 0, OFF_WRIST, 0);
++  pbl_test_assert(on > 0 && on <= 14 * HR_WEAR_OFF_EVENTS);
++
++  // Put back on: measuring again within the longest wait, in full
++  on = prv_hr_on_time(HR_WEAR_RECHECK_MIN_S * 2, 70, CONF_GOOD, 500);
++  pbl_test_assert(on >= 10);
++  on = prv_hr_on_time(3 * hour, 70, CONF_GOOD, 500);
++  pbl_test_assert(on >= 3 * 5 * 10);
++
++  // On a table that reflects like skin: contact, noise readings, no movement
++  (void)prv_hr_on_time(hour, 90, CONF_WORST, 0);
++  on = prv_hr_on_time(12 * hour, 90, CONF_WORST, 0);
++  pbl_test_assert(on > 0 && on <= 13 * (HR_WEAR_NO_PULSE_S + 1));
++
++  // Worn again; then carried in a bag: moves, no contact. Checks space out.
++  (void)prv_hr_on_time(2 * hour, 70, CONF_GOOD, 500);
++  on = prv_hr_on_time(12 * hour, 0, OFF_WRIST, 500);
++  pbl_test_assert(on > 0 && on <= 60 * HR_WEAR_OFF_EVENTS);
++
++  // Worn but moving, no usable pulse (exercise, loose strap): keeps trying, never locked out
++  (void)prv_hr_on_time(2 * hour, 70, CONF_GOOD, 500);
++  on = prv_hr_on_time(3 * hour, 90, CONF_WORST, 500);
++  pbl_test_assert(on >= 3 * 5 * 30);
++
++  s_test_minute_resets_hr = false;
++  s_test_minute_vmc = 0;
++}
++
++// The verdict's own rules
++PBL_TEST(activity, hr_wear_gate_rules) {
++  struct hr_wear_gate g = {};
++
++  // Two off events with contact between them do not end a measurement
++  hr_wear_gate_start(&g);
++  hr_wear_gate_event(&g, true, 0);
++  hr_wear_gate_event(&g, true, 0);
++  hr_wear_gate_event(&g, false, 20);
++  hr_wear_gate_event(&g, true, 0);
++  pbl_test_assert(!hr_wear_gate_should_stop(&g, 10, false));
++
++  // A single motionless measurement without a pulse is not enough
++  hr_wear_gate_start(&g);
++  hr_wear_gate_event(&g, false, 20);
++  pbl_test_assert(!hr_wear_gate_should_stop(&g, HR_WEAR_NO_PULSE_S - 1, true));
++  pbl_test_assert(hr_wear_gate_should_stop(&g, HR_WEAR_NO_PULSE_S, true));
++  hr_wear_gate_end(&g, 1000, true);
++  pbl_test_assert(!g.off);
++  hr_wear_gate_start(&g);
++  hr_wear_gate_end(&g, 2000, true);
++  pbl_test_assert(g.off);
++
++  // Movement triggers a check after a minute, stillness only after an hour
++  pbl_test_assert(!hr_wear_gate_recheck(&g, 2059, false));
++  pbl_test_assert(hr_wear_gate_recheck(&g, 2060, false));
++  pbl_test_assert(!hr_wear_gate_recheck(&g, 5599, true));
++  pbl_test_assert(hr_wear_gate_recheck(&g, 5600, true));
++}
++#else
+ // ---------------------------------------------------------------------------------------
+ // Test that we subscribe to the HR events at the expected times
+ PBL_TEST(activity, hrm_sampling_period) {
+@@ -2669,6 +2762,7 @@ PBL_TEST(activity, hrm_sampling_period) {
+   }
+   pbl_test_assert_eq(s_hrm_manager_update_interval, 1);
+ }
++#endif // CONFIG_SERVICE_ACTIVITY_HR_WEAR_GATE
+ 
+ // ---------------------------------------------------------------------------------------
+ // Test that average heart rate is reported correctly
+diff --git a/pebble/tests/unit/services/test_hrm_manager.c b/pebble/tests/unit/services/test_hrm_manager.c
+index 4ec97fbbe883447163d6ff4fa3ba447f177ed453..9a996e65f871135261e061526dff2c00a10edf4f 100644
+--- a/pebble/tests/unit/services/test_hrm_manager.c
++++ b/pebble/tests/unit/services/test_hrm_manager.c
+@@ -47,9 +47,14 @@ static struct {
+   bool low_latency;
+   int enable_count;
+   int enable_failures;
++  int enable_oom;
+ } s_hrm_state;
+ 
+ int hrm_ppg_start(HRMFeature features, bool low_latency) {
++  if (s_hrm_state.enable_oom > 0) {
++    s_hrm_state.enable_oom--;
++    return -ENOMEM;
++  }
+   if (s_hrm_state.enable_failures > 0) {
+     s_hrm_state.enable_failures--;
+     return -EIO;
+@@ -1532,6 +1537,24 @@ PBL_TEST(hrm_manager, enable_failure_retries_after_backoff) {
+   sys_hrm_manager_unsubscribe(session_ref);
+ }
+ 
++// Running out of memory is not a broken sensor: it is retried past the failure limit.
++PBL_TEST(hrm_manager, out_of_memory_never_gives_up) {
++  hrm_manager_enable(false);
++  HRMSessionRef session_ref = sys_hrm_manager_app_subscribe(1, 600, 0, HRMFeature_BPM);
++  fake_sys_work_callbacks_invoke_pending();
++  s_hrm_state.enable_oom = HRM_MAX_ENABLE_FAILURES + 2;
++  hrm_manager_enable(true);
++  fake_sys_work_callbacks_invoke_pending();
++  for (int i = 0; i < HRM_MAX_ENABLE_FAILURES + 2; ++i) {
++    pbl_test_assert(!hrm_ppg_is_running());
++    prv_advance_time_ms(HRM_SENSOR_SPIN_UP_SEC * PBL_MSEC_PER_SEC);
++    fake_work_fire(prv_get_timer());
++    fake_sys_work_callbacks_invoke_pending();
++  }
++  pbl_test_assert(hrm_ppg_is_running());
++  sys_hrm_manager_unsubscribe(session_ref);
++}
++
+ // Retries stop once the failure limit is reached.
+ PBL_TEST(hrm_manager, enable_failure_limit_stops_retries) {
+   hrm_manager_enable(false);
+diff --git a/pebble/tests/unit/services/test_vibe.c b/pebble/tests/unit/services/test_vibe.c
+index ab52b9e4ab8ac1b59047f46ed2b74d5d31384a28..b0d5d4e65e196442f2d141c6239ae02e86f68d3d 100644
+--- a/pebble/tests/unit/services/test_vibe.c
++++ b/pebble/tests/unit/services/test_vibe.c
+@@ -543,6 +543,22 @@ PBL_TEST(vibe, scaled_effect_scales_the_default_strength) {
+   vibes_set_default_vibe_strength(VIBE_STRENGTH_MAX);
+ }
+ 
++PBL_TEST(vibe, default_strength_off_silences_pulses_and_effects) {
++  vibes_set_default_vibe_strength(VIBE_STRENGTH_OFF);
++
++  vibes_short_pulse();
++  prv_start_vibes();
++  pbl_test_assert_eq(s_vibe_on, false);
++  prv_run_vibes();
++
++  vibes_play_effect(VibeEffect_Thud);
++  prv_run_vibes();
++  pbl_test_assert_eq(s_play_count, 0);
++  pbl_test_assert_eq(s_vibe_on, false);
++
++  vibes_set_default_vibe_strength(VIBE_STRENGTH_MAX);
++}
++
+ PBL_TEST(vibe, invalid_effect_is_rejected) {
+   pbl_test_assert(!sys_vibe_pattern_enqueue_effect((VibeEffect)3, 100));
+ }
+diff --git a/pebble/tests/unit/services/test_vibe_intensity.c b/pebble/tests/unit/services/test_vibe_intensity.c
+index 7c724760e9a35de112abc1ed4baec8ccf1efa123..7df8b24bf435f0905bbd6ecd33e29b3487bc4c42 100644
+--- a/pebble/tests/unit/services/test_vibe_intensity.c
++++ b/pebble/tests/unit/services/test_vibe_intensity.c
+@@ -29,6 +29,14 @@ PBL_TEST(vibe_intensity, get_string_for_intensity) {
+                          "Standard - Medium");
+   pbl_test_assert_str_eq(vibe_intensity_get_string_for_intensity(VibeIntensityHigh),
+                          "Standard - High");
++  pbl_test_assert_str_eq(vibe_intensity_get_string_for_intensity(VibeIntensityOff), "Off");
++}
++
++PBL_TEST(vibe_intensity, off_is_silent_and_stored_values_keep_their_meaning) {
++  pbl_test_assert_eq(get_strength_for_intensity(VibeIntensityOff), 0);
++  pbl_test_assert_eq(get_strength_for_intensity(VibeIntensityHigh), 100);
++  pbl_test_assert_eq(VibeIntensityHigh, 2);
++  pbl_test_assert_eq(VibeIntensityOff, 3);
+ }
+ 
+ PBL_TEST(vibe_intensity, cycle_next) {
+@@ -38,6 +46,9 @@ PBL_TEST(vibe_intensity, cycle_next) {
+   // Medium -> High
+   pbl_test_assert(vibe_intensity_cycle_next(VibeIntensityMedium) == VibeIntensityHigh);
+ 
+-  // High -> Low
+-  pbl_test_assert(vibe_intensity_cycle_next(VibeIntensityHigh) == VibeIntensityLow);
++  // High -> Off
++  pbl_test_assert(vibe_intensity_cycle_next(VibeIntensityHigh) == VibeIntensityOff);
++
++  // Off -> Low
++  pbl_test_assert(vibe_intensity_cycle_next(VibeIntensityOff) == VibeIntensityLow);
+ }

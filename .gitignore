@@ -1,0 +1,8 @@
+worktrees/
+build/
+keys/
+.sdk*/
+.venv/
+.home/
+.tmp/
+__pycache__/

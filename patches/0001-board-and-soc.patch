@@ -1,0 +1,1227 @@
+diff --git a/boards/rock/Kconfig b/boards/rock/Kconfig
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a66b9050cbe72a95ea6e1b5f4aabca741f1f027
+--- /dev/null
++++ b/boards/rock/Kconfig
+@@ -0,0 +1,40 @@
++# SPDX-FileCopyrightText: 2026 Kospet Rock port contributors
++# SPDX-License-Identifier: Apache-2.0
++
++config BOARD_ROCK
++    bool
++    default y
++
++# No PebbleOS recovery firmware: where the firmware would reset into PRF, ask the Nordic SDK DFU
++# bootloader to stay in DFU mode instead (GPREGRET bit 0).
++config RECOVERY_NORDIC_DFU
++    bool
++    default y
++
++config BOARD_ROCK_BATTERY_SCALE_PERMILLE
++    int "Battery voltage calibration, per mille"
++    default 976
++    help
++      Scales the measured battery voltage. 976: on 2026-11-18 PebbleOS read 3872 mV where the Rock's
++      Espruino port (50-sample average, batFullVoltage ~0.608 tuned for this watch) gave 3.78 V-equivalent
++      (32 %), i.e. PebbleOS read 2.4 % high.
++
++config BOARD_ROCK_DIAG
++    bool "Boot breadcrumbs in internal flash at 0xF4000"
++    help
++      Diagnostic build: the backlight turns on at reset and boot stages, device inits and faults are
++      logged to the free internal-flash page at 0xF4000 (above the image, below Espruino's FDS pages and the bootloader).
++
++config BOARD_ROCK_FLASH_IDLE_PM
++	bool "Power the external flash down at idle (experimental)"
++	help
++	  Upstream FLASH_IDLE_PM on the Rock: deep power-down of the SPI NOR between accesses
++	  (typically tens of uA saved). Off by default until tried on the watch; the build
++	  variant pt_crisp_flashpm turns it on.
++
++config BOARD_ROCK_DCDC
++	bool "DC/DC converter"
++	default y
++	help
++	  Run the nRF52840 from its DC/DC converter instead of the LDO, 20 s after boot. The board
++	  has the inductor: the stock firmware (MOY-NAY5-2.0.3) sets DCDCEN first thing in main().
+diff --git a/boards/rock/Kconfig.defconfig b/boards/rock/Kconfig.defconfig
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ba8e26fdd1a955b5cfd00c010c8e30ce873512b
+--- /dev/null
++++ b/boards/rock/Kconfig.defconfig
+@@ -0,0 +1,45 @@
++# SPDX-FileCopyrightText: 2026 Kospet Rock port contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Kospet Rock / C16: the installed Espruino SDK15 DFU bootloader (0xF8000) and
++# S140 6.0.0 (MBR + SoftDevice, 0x0-0x26000) stay. PebbleOS is an ordinary
++# application-only DFU image at the end of the SoftDevice, which it never
++# enables (hardware-proven by hwtest/boot_probe, 2026-11-16).
++# FLASH_OFFSET 0x26000 / FW_FLASH_SIZE 0xd2000: the "code" partition in rock.dts.
++
++# The bootloader starts a 5 s watchdog before it runs the application.
++config WATCHDOG_NRF5_DFU_ESCAPE_PIN
++    default 26
++
++config WATCHDOG
++    default y
++
++
++# Colour build (scripts/rock_build_color.sh: -DCONFIG_PLATFORM_EMERY=y), Pebble Time 2 resources.
++# The nRF52840 has 256 KiB of RAM; the colour kernel's bss is ~127 KiB (200x228 framebuffer). The app
++# RAM must be a size the ARMv7-M MPU can describe (64/80/96 KiB below the top of RAM, see
++# scripts/check_rock_ram_layout.py) and hold the largest segment (system apps) + AppState (52176 B
++# with the colour framebuffer). 80 KiB: every app gets a 29 KiB segment (stack included), the kernel
++# heap ~37 KiB (flint build: ~62 KiB). Emery: 132 KiB segments on a Pebble Time 2.
++config RESOURCES_BOARD
++    default "obelix" if PLATFORM_EMERY
++    default "rock_basalt" if PLATFORM_BASALT
++    default "asterix"
++# The app RAM itself is in pebble/Kconfig (BOARD_ROCK && PLATFORM_EMERY): platform defaults
++# come before a board's.
++
++# Pebble Time mode: 144x168 at exactly 3/2 (216x252) with a black border, so watchface edges stay
++# off the panel's rounded corners (user report 2026-11-18).
++config DISPLAY_SITRONIX_ST7789_INSET
++    default 12 if PLATFORM_BASALT
++
++# The external flash: unidentified 8 MiB part (drivers/flash, generic part).
++config FLASH_SPI_NOR_GENERIC
++    default y
++
++# Model reported until manufacturing data is written (the Rock has none): the watch the phone app
++# should see in each mode. The colour is the platform's first option (pebble mfg_info Kconfig).
++config MFG_INFO_MODEL
++    default "snowy_dvt" if PLATFORM_BASALT
++    default "obelix" if PLATFORM_EMERY
++    default "asterix"
+diff --git a/boards/rock/defconfig b/boards/rock/defconfig
+new file mode 100644
+index 0000000000000000000000000000000000000000..0db6fe25d9da3eff55d1d682fc0cb3f109971ced
+--- /dev/null
++++ b/boards/rock/defconfig
+@@ -0,0 +1,15 @@
++# Kospet Rock board configuration
++
++CONFIG_SOC_NRF52840=y
++
++
++
++
++# UICR belongs to the installed bootloader: never rewrite it (P0.18 may not be a reset line).
++# CONFIG_SOC_NRF52_UICR_FIXUP is not set
++# No 32.768 kHz crystal on the Rock.
++CONFIG_CLK_NRF52_LFCLK_RC=y
++CONFIG_FLASH_SPI_NOR_GENERIC=y
++# No PRF: missing system resources reboot into the installed DFU bootloader (DfuTarg).
++# No reset button: the watchdog runs from reset (the bootloader does not always start it).
++# CONFIG_TOUCH_CST816_FW_UPDATE is not set
+diff --git a/boards/rock/diag.h b/boards/rock/diag.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..156d0fb8544126f5d8dcff25985f261cb7a91965
+--- /dev/null
++++ b/boards/rock/diag.h
+@@ -0,0 +1,18 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include <stdint.h>
++
++/*
++ * Boot breadcrumbs for boards without a debug port (Kospet Rock): with CONFIG_BOARD_ROCK_DIAG each
++ * PBL_DIAG() appends a word to a spare internal-flash page, read back from another firmware.
++ */
++#ifdef CONFIG_BOARD_ROCK_DIAG
++void pbl_diag_begin(void);
++void pbl_diag_mark(uint32_t v);
++#define PBL_DIAG(v) pbl_diag_mark((uint32_t)(v))
++#else
++#define PBL_DIAG(v) ((void)0)
++#endif
+diff --git a/boards/rock/rock.c b/boards/rock/rock.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..c493c491c5a8ed61c8b9c939b8618f885f3e680d
+--- /dev/null
++++ b/boards/rock/rock.c
+@@ -0,0 +1,583 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++/*
++ * Kospet Rock battery: no fuel gauge or charger IC. The cell voltage reaches AIN6 (P0.30) through a
++ * divider and the charger's status output is P0.08, low while charging. Calibration is the Rock
++ * Espruino port's, hardware-verified there: SAADC with the VDD/4 reference and 1/4 gain (full scale
++ * = VDD) reads 0.6 of full scale for a 4.2 V cell (ESPR_BATTERY_FULL_VOLTAGE=0.6, C16.py). The
++ * reading is ratiometric to VDD, as Espruino's analogRead.
++ */
++
++#include "rock.h"
++#include <pbl/drivers/timer.h>
++#include <pbl/drivers/timer/driver.h>
++#include <pbl/drivers/sensor/ppg/hrs3603.h>
++#include <pbl/kernel/delay.h>
++#include <pbl/kernel/idle.h>
++#include <pbl/kernel/irq.h>
++#include <pbl/kernel/mmio.h>
++#include <pbl/kernel/time.h>
++#include <pbl/kernel/timer.h>
++#include <pbl/kernel/work.h>
++#include <pbl/device.h>
++#include <pbl/util/math.h>
++
++#include <string.h>
++
++#define SAADC_BASE 0x40007000U
++#define SAADC_TASKS_START 0x000U
++#define SAADC_TASKS_SAMPLE 0x004U
++#define SAADC_TASKS_STOP 0x008U
++#define SAADC_EVENTS_STARTED 0x100U
++#define SAADC_EVENTS_END 0x104U
++#define SAADC_EVENTS_STOPPED 0x114U
++#define SAADC_ENABLE 0x500U
++#define SAADC_CH0_PSELP 0x510U
++#define SAADC_CH0_PSELN 0x514U
++#define SAADC_CH0_CONFIG 0x518U
++#define SAADC_RESOLUTION 0x5F0U
++#define SAADC_OVERSAMPLE 0x5F4U
++#define SAADC_SAMPLERATE 0x5F8U
++#define SAADC_RESULT_PTR 0x62CU
++#define SAADC_RESULT_MAXCNT 0x630U
++
++#define PSEL_AIN6 7U
++#define CONFIG_GAIN1_4 (2U << 8) /* GAIN field: 2 = 1/4 (5 is gain 1, which pinned every reading at full scale) */
++#define CONFIG_REFSEL_VDD1_4 (1U << 12)
++#define CONFIG_TACQ_40US (5U << 16)
++#define CONFIG_BURST (1U << 24)
++#define RESOLUTION_12BIT 2U
++#define OVERSAMPLE_16X 4U
++
++#define P0_BASE 0x50000000U
++#define P0_IN 0x510U
++#define P0_PIN_CNF(n) (0x700U + 4U * (n))
++#define PIN_CHARGING 8U
++#define PIN_CNF_INPUT_PULLUP (3U << 2) /* input, buffer connected, pull-up */
++
++/* 4.2 V at 0.6 of the 12-bit full scale: mV = raw * 4200 / (0.6 * 4096) */
++#define RAW_TO_MV(raw)                                                                         \
++  ((int)((((raw) * 4200U * 10U) / (6U * 4096U)) * CONFIG_BOARD_ROCK_BATTERY_SCALE_PERMILLE / 1000U))
++
++static bool s_charging;
++
++#define P0_OUTSET 0x508U
++#define P0_DIRSET 0x518U
++#define PIN_MOTOR 6U        /* active low */
++#define PIN_SENSOR_POWER 7U /* high: powers the I2C sensors and the motor */
++#define FLASH_PINS ((1U << 17) | (1U << 22) | (1U << 23)) /* CS, WP, HOLD */
++
++/*
++ * P0.07 powers the I2C sensors (SC7A20, CST816S, HRS3603) and the motor; unpowered, they hold the
++ * bus low and the first I2C transfer never ends (hardware, diag build 2026-11-17). Drive it before
++ * any driver, motor off first, as the Rock's Espruino port does (D6 high, then D7 high).
++ */
++
++#ifdef CONFIG_BOARD_ROCK_DIAG
++#include "diag.h"
++#define DIAG_LEFT_FOR_DFU 0xDF000003U
++bool rock_diag_hung_boot_logged(void);
++#endif
++
++/*
++ * Finish an LFRC calibration that a reset cut short. Every start here follows a soft reset out of
++ * Espruino or the DFU bootloader, whose SoftDevice calibrates the LFRC. Nordic DevZone 113429
++ * (nRF52840): a reset during calibration leaves the clock's calibration logic stuck. The RTC, and
++ * even the watchdog, then stop until a power cycle. The workaround that thread reports is to run
++ * the HFXO at start long enough for the pending calibration to complete.
++ */
++static void prv_lfrc_unstick(void) {
++  const uint32_t clk = 0x40000000U;
++
++  pbl_writel(0U, clk + 0x100U);                                /* EVENTS_HFCLKSTARTED */
++  pbl_writel(1U, clk + 0x000U);                                /* TASKS_HFCLKSTART */
++  for (volatile uint32_t i = 0U; i < 64000U && pbl_readl(clk + 0x100U) == 0U; i++) { /* ~10 ms */
++  }
++  for (volatile uint32_t i = 0U; i < 320000U && pbl_readl(clk + 0x10CU) == 0U; i++) { /* DONE, ~50 ms */
++  }
++#ifdef CONFIG_BOARD_ROCK_DIAG
++  pbl_diag_mark(0xCA1E0000U | (pbl_readl(clk + 0x100U) << 4) | pbl_readl(clk + 0x10CU));
++  pbl_diag_mark(pbl_readl(clk + 0x418U));                      /* LFCLKSTAT */
++  pbl_diag_mark(pbl_readl(clk + 0x414U));                      /* LFCLKRUN */
++#endif
++  pbl_writel(0U, clk + 0x10CU);
++  pbl_writel(1U, clk + 0x004U);                                /* TASKS_HFCLKSTOP */
++}
++
++/*
++ * The bootloader does not always leave the watchdog running, and the watch has no reset button:
++ * start it before anything can hang, so a hang always ends in a reset. A running watchdog keeps
++ * its configuration; the watchdog driver feeds RR0 as usual.
++ */
++static void prv_early_watchdog(void) {
++  const uintptr_t wdt = 0x40010000U;
++
++  if ((pbl_readl(wdt + 0x400U) & 1U) != 0U) { /* RUNSTATUS */
++    return;
++  }
++  pbl_writel(1U /* run while sleeping, pause while halted by a debugger */, wdt + 0x50CU);
++  pbl_writel((32768ULL * CONFIG_WATCHDOG_TIMEOUT_MS) / 1000U, wdt + 0x504U); /* CRV */
++  pbl_writel(1U, wdt + 0x508U);                                            /* RREN: RR0 */
++  pbl_writel(1U, wdt + 0x000U);                                            /* TASKS_START */
++}
++
++void pbl_board_early_init(void) {
++  pbl_writel(1U << PIN_MOTOR, P0_BASE + P0_OUTSET);
++  pbl_writel(1U << PIN_MOTOR, P0_BASE + P0_DIRSET);
++  pbl_writel(1U << PIN_SENSOR_POWER, P0_BASE + P0_OUTSET);
++  pbl_writel(1U << PIN_SENSOR_POWER, P0_BASE + P0_DIRSET);
++  /* External flash CS, WP and HOLD high whenever the QSPI peripheral does not drive them (it is
++   * off at idle with FLASH_IDLE_PM): floating inputs leak and could select the part. */
++  pbl_writel(FLASH_PINS, P0_BASE + P0_OUTSET);
++  pbl_writel(FLASH_PINS, P0_BASE + P0_DIRSET);
++#ifdef CONFIG_BOARD_ROCK_DIAG
++  /*
++   * Hardware-only exit for diagnostic builds: the watchdog is not fed until boot completes
++   * (pbl_board_watchdog_may_feed), so a boot that hangs anywhere, even with interrupts off, ends
++   * in a watchdog reset; this turns it into DfuTarg. RESETREAS.DOG alone is not enough: it
++   * accumulates (Espruino's watchdog) and the bootloader's own watchdog can reset after a DFU
++   * (v12 went straight to DfuTarg on every start, hardware 2026-11-17). So it must also be one of
++   * our diagnostic runs, from the log: armed marker present and no left-for-DFU marker yet.
++   */
++  uint32_t resetreas = pbl_readl(0x40000400U);
++  bool hung = rock_diag_hung_boot_logged();
++
++  pbl_diag_mark(0xE1000000U | (hung ? 1U : 0U)); /* new start: reset reason follows */
++  pbl_diag_mark(resetreas);
++  if ((resetreas & (1U << 1)) != 0U && hung) {
++    pbl_diag_mark(DIAG_LEFT_FOR_DFU);              /* never twice in a row */
++    pbl_writel(pbl_readl(0x40000400U), 0x40000400U); /* clear RESETREAS */
++    pbl_writel(0x01U, 0x4000051CU);                /* GPREGRET: enter DFU */
++    __asm volatile("dsb" ::: "memory");
++    pbl_writel(0x05FA0004U, 0xE000ED0CU);          /* soft reset */
++    for (;;) {
++    }
++  }
++  pbl_writel(pbl_readl(0x40000400U), 0x40000400U); /* consumed: clear RESETREAS */
++#endif
++
++  /* BTN1 (P0.26, active high) readable from reset: the watchdog DFU escape watches it. */
++  pbl_writel(1U << 2 /* input, buffer connected, pull-down */, P0_BASE + P0_PIN_CNF(26U));
++
++  /*
++   * Recovery, as on Espruino watches: BTN1 held while the firmware starts skips PebbleOS and
++   * reboots into the DFU bootloader (GPREGRET bit 0), however long it is held. The bootloader
++   * itself only gives DFU for a release within 3 s; held longer it starts the app, which lands
++   * here. Holding BTN1 ~10 s at any other time does the same through the watchdog
++   * (CONFIG_WATCHDOG_NRF5_DFU_ESCAPE_PIN).
++   */
++  for (volatile uint32_t i = 0U; i < 6400U; i++) { /* ~1 ms for the pull-down to settle */
++  }
++  if ((pbl_readl(P0_BASE + P0_IN) & (1U << 26)) != 0U) {
++#ifdef CONFIG_BOARD_ROCK_DIAG
++    pbl_diag_mark(0xDF000004U);                     /* left for DFU: BTN1 at start */
++#endif
++    pbl_writel(0x01U, 0x4000051CU);                 /* POWER GPREGRET: enter DFU */
++    __asm volatile("dsb" ::: "memory");
++    pbl_writel(0x05FA0004U, 0xE000ED0CU);           /* SCB AIRCR: SYSRESETREQ */
++    for (;;) {
++    }
++  }
++  prv_lfrc_unstick();
++  prv_early_watchdog();
++}
++
++
++static bool prv_charging(void) {
++  return (pbl_readl(P0_BASE + P0_IN) & (1U << PIN_CHARGING)) == 0U;
++}
++
++
++static void prv_check_charger(void) {
++  bool charging = prv_charging();
++
++  if (charging != s_charging) {
++    s_charging = charging;
++    pbl_charger_report_online_changed(&rock_charger);
++  }
++}
++
++static int prv_charger_init(const struct pbl_charger *charger) {
++  pbl_writel(PIN_CNF_INPUT_PULLUP, P0_BASE + P0_PIN_CNF(PIN_CHARGING));
++  pbl_writel(PSEL_AIN6, SAADC_BASE + SAADC_CH0_PSELP);
++  pbl_writel(0U, SAADC_BASE + SAADC_CH0_PSELN);
++  pbl_writel(CONFIG_GAIN1_4 | CONFIG_REFSEL_VDD1_4 | CONFIG_TACQ_40US | CONFIG_BURST,
++             SAADC_BASE + SAADC_CH0_CONFIG);
++  pbl_writel(RESOLUTION_12BIT, SAADC_BASE + SAADC_RESOLUTION);
++  pbl_writel(OVERSAMPLE_16X, SAADC_BASE + SAADC_OVERSAMPLE);
++  pbl_writel(0U, SAADC_BASE + SAADC_SAMPLERATE);
++  pbl_busy_wait_us(10);
++  s_charging = prv_charging();
++  return 0;
++}
++
++static int prv_millivolts(void) {
++  static volatile int16_t result;
++  static int s_last_mv = 3800; /* until the first good sample */
++  int ret;
++
++  prv_check_charger();
++
++  pbl_writel(1U, SAADC_BASE + SAADC_ENABLE);
++  pbl_writel((uint32_t)&result, SAADC_BASE + SAADC_RESULT_PTR);
++  pbl_writel(1U, SAADC_BASE + SAADC_RESULT_MAXCNT);
++  pbl_writel(0U, SAADC_BASE + SAADC_EVENTS_END);
++  pbl_writel(0U, SAADC_BASE + SAADC_EVENTS_STARTED);
++  pbl_writel(1U, SAADC_BASE + SAADC_TASKS_START);
++  /* SAMPLE only counts once the SAADC has STARTED (nrfx and Espruino wait for it too) */
++  ret = PBL_POLL_BUSY_US(pbl_readl(SAADC_BASE + SAADC_EVENTS_STARTED) != 0U, 5, 1000U);
++  if (ret == 0) {
++    pbl_writel(1U, SAADC_BASE + SAADC_TASKS_SAMPLE);
++    ret = PBL_POLL_BUSY_US(pbl_readl(SAADC_BASE + SAADC_EVENTS_END) != 0U, 5, 5000U);
++  }
++  pbl_writel(0U, SAADC_BASE + SAADC_EVENTS_STOPPED);
++  pbl_writel(1U, SAADC_BASE + SAADC_TASKS_STOP);
++  (void)PBL_POLL_BUSY_US(pbl_readl(SAADC_BASE + SAADC_EVENTS_STOPPED) != 0U, 5, 1000U);
++  pbl_writel(0U, SAADC_BASE + SAADC_ENABLE);
++
++  /* The battery service takes this as an unsigned voltage: an error code would read as a huge one
++   * (100 % forever). Keep the last good sample instead. */
++  if (ret == 0) {
++    s_last_mv = RAW_TO_MV((uint32_t)(result < 0 ? 0 : result));
++  }
++  return s_last_mv;
++}
++
++/* The charger's status output is all there is: P0.08 low = on external power and charging. */
++static int prv_charger_is_online(const struct pbl_charger *charger, bool *online) {
++  *online = prv_charging();
++  return 0;
++}
++
++static int prv_charger_get_status(const struct pbl_charger *charger,
++                                  enum pbl_charger_status *status) {
++  *status = prv_charging() ? PBL_CHARGER_STATUS_CONSTANT_CURRENT : PBL_CHARGER_STATUS_UNKNOWN;
++  return 0;
++}
++
++static int prv_charger_get_measurements(const struct pbl_charger *charger,
++                                        struct pbl_charger_measurements *meas) {
++  meas->voltage_mv = prv_millivolts();
++  meas->current_ua = 0;
++  meas->temp_mc = 25000;
++  return 0;
++}
++
++static const struct pbl_charger_ops s_charger_ops = {
++  .init = prv_charger_init,
++  .is_online = prv_charger_is_online,
++  .get_status = prv_charger_get_status,
++  .get_measurements = prv_charger_get_measurements,
++};
++
++PBL_CHARGER_STATE_DEFINE(rock_charger);
++const struct pbl_charger rock_charger =
++    PBL_CHARGER_INIT(rock_charger, "charger", nullptr, &s_charger_ops);
++PBL_DEVICE_REGISTER(rock_charger, &rock_charger.dev);
++
++#ifdef CONFIG_BOARD_ROCK_DIAG
++#include "diag.h"
++
++#ifdef CONFIG_PLATFORM_COLOR
++/* The colour image reaches 0xF4xxx: the log borrows Espruino's empty FDS data page (header
++ * DEADC0DE F11E01FF), which the user restores afterwards (build/rock_color_diag/README.md). */
++#define DIAG_PAGE 0xF5000U
++#else
++#define DIAG_PAGE 0xF4000U /* below Espruino's FDS pages (0xF5000-0xF7FFF); images end below it */
++#endif
++#define DIAG_END (DIAG_PAGE + 0x1000U)
++#define NVMC_BASE 0x4001E000U
++#define NVMC_READY 0x400U
++#define NVMC_CONFIG 0x504U
++#define NVMC_ERASEPAGE 0x508U
++#define MPU_CTRL 0xE000ED94U
++
++static uint32_t s_diag_next;
++
++#define DIAG_ARMED 0xA12ED013U
++#define DIAG_BOOT_DONE (0xB0071000U + 39U)
++#define DIAG_LEFT_FOR_DFU 0xDF000003U
++
++/* Before pbl_diag_begin (board early init): append after the previous boot's log. */
++static void prv_diag_find_next(void) {
++  for (s_diag_next = DIAG_PAGE; s_diag_next < DIAG_END; s_diag_next += 4U) {
++    if (pbl_readl(s_diag_next) == 0xFFFFFFFFU) {
++      return;
++    }
++  }
++}
++
++bool rock_diag_hung_boot_logged(void) {
++  bool armed = false;
++  uint32_t last = 0xFFFFFFFFU;
++
++  for (uint32_t a = DIAG_PAGE; a < DIAG_END; a += 4U) {
++    uint32_t v = pbl_readl(a);
++
++    if (v == DIAG_ARMED) {
++      armed = true;
++    }
++    if (v != 0xFFFFFFFFU) {
++      last = v;
++    }
++  }
++
++  return armed && (last & 0xFF000000U) != 0xDF000000U;
++}
++
++static void prv_nvmc_wait(void) {
++  while ((pbl_readl(NVMC_BASE + NVMC_READY) & 1U) == 0U) {
++  }
++}
++
++void pbl_diag_begin(void) {
++  /* Append across reboots (v16) so the log shows every start and its reset reason; erase only when
++   * half full. */
++  prv_diag_find_next();
++  if (s_diag_next >= DIAG_PAGE + 0x800U) {
++    pbl_writel(2U, NVMC_BASE + NVMC_CONFIG);
++    pbl_writel(DIAG_PAGE, NVMC_BASE + NVMC_ERASEPAGE);
++    prv_nvmc_wait();
++    pbl_writel(0U, NVMC_BASE + NVMC_CONFIG);
++    s_diag_next = DIAG_PAGE;
++  }
++  pbl_diag_mark(DIAG_ARMED); /* this boot may end in the watchdog exit */
++  /* Backlight on (P0.12, active high): proves the image runs at all. */
++  pbl_writel(1U << 12, P0_BASE + 0x518U);
++  pbl_writel(1U << 12, P0_BASE + 0x508U);
++}
++
++void pbl_diag_mark(uint32_t v) {
++  uint32_t primask;
++  extern bool rock_boot_done;
++
++  if (v == 0xB0071000U + 39U) {
++    rock_boot_done = true;
++  }
++
++  __asm volatile("mrs %0, primask\n cpsid i" : "=r"(primask));
++  if (s_diag_next == 0U) {
++    prv_diag_find_next();
++  }
++  if (s_diag_next >= DIAG_PAGE && s_diag_next < DIAG_END) {
++    /* The MPU maps flash read-only: lift it for the write (HardFault otherwise). */
++    uint32_t mpu = pbl_readl(MPU_CTRL);
++
++    pbl_writel(mpu & ~1U, MPU_CTRL);
++    __asm volatile("dsb\n isb" ::: "memory");
++    pbl_writel(1U, NVMC_BASE + NVMC_CONFIG);
++    pbl_writel(v, s_diag_next);
++    prv_nvmc_wait();
++    pbl_writel(0U, NVMC_BASE + NVMC_CONFIG);
++    pbl_writel(mpu, MPU_CTRL);
++    __asm volatile("dsb\n isb" ::: "memory");
++    s_diag_next += 4U;
++  }
++  __asm volatile("msr primask, %0" ::"r"(primask));
++}
++#endif
++
++/*
++ * Recovery escape that needs neither the watchdog nor a working main thread: a 100 ms timer in the
++ * kernel tick interrupt. BTN1 held 6 s -> GPREGRET bit 0 + soft reset, the path Espruino's dfu()
++ * uses (proven on this watch; a watchdog reset would clear GPREGRET). Diagnostic builds also
++ * leave for DfuTarg when boot has not finished after 2 min (backup to the 90 s watchdog exit).
++ */
++#define ESCAPE_TICK_MS 500U /* 2 wake-ups/s: was 100 ms, a battery cost for a 6 s hold */
++#define ESCAPE_HOLD_MS 6000U
++#define BOOT_DEADLINE_MS 120000U
++
++static struct pbl_timer s_escape_timer;
++static bool s_escape_started;
++static uint32_t s_held_ms;
++#ifdef CONFIG_BOARD_ROCK_DIAG
++static uint32_t s_up_ms;
++bool rock_boot_done;
++#endif
++
++[[noreturn]] static void prv_reboot_to_dfu(uint32_t why) {
++#ifdef CONFIG_BOARD_ROCK_DIAG
++  pbl_diag_mark(0xDF000000U | why);
++#endif
++  pbl_writel(0x01U, 0x4000051CU);        /* POWER GPREGRET: enter DFU */
++  __asm volatile("dsb" ::: "memory");
++  pbl_writel(0x05FA0004U, 0xE000ED0CU);  /* SCB AIRCR: SYSRESETREQ (soft reset keeps GPREGRET) */
++  for (;;) {
++  }
++}
++
++static void prv_charger_work(void *data) {
++  prv_check_charger();
++}
++
++/*
++ * Where the battery goes, sampled by the escape timer (2/s) and an idle hook: shown and restarted
++ * by Settings > System > Information > Power.
++ */
++static struct {
++  uint64_t since_us;
++  uint64_t idle_us;
++  uint32_t ticks, hfxo, hr, wakes;
++} s_pwr;
++
++static void prv_idle_count(pbl_idle_state_id_t state, void *arg) {
++  s_pwr.wakes++;
++}
++
++PBL_IDLE_HOOK_DEFINE(rock_power, prv_idle_count, nullptr, nullptr);
++
++void rock_power_stats(struct rock_power_stats *out) {
++  const uint64_t now = pbl_uptime_us(), idle = pbl_idle_residency_us(0);
++  const uint32_t ms = (uint32_t)((now - s_pwr.since_us) / 1000U) + 1U;
++  const uint32_t idle_ms = (uint32_t)((idle - s_pwr.idle_us) / 1000U);
++  const uint32_t n = PBL_MAX(s_pwr.ticks, 1U);
++
++  out->cpu_permille = (uint16_t)(1000U - PBL_MIN((uint64_t)idle_ms * 1000U / ms, 1000U));
++  out->wakes_per_s = (uint16_t)((uint64_t)s_pwr.wakes * 1000U / ms);
++  out->hfxo_percent = (uint8_t)(s_pwr.hfxo * 100U / n);
++  out->hr_percent = (uint8_t)(s_pwr.hr * 100U / n);
++  s_pwr = (typeof(s_pwr)){.since_us = now, .idle_us = idle};
++}
++
++static void prv_power_sample(void) {
++  s_pwr.ticks++;
++  if ((pbl_readl(0x4000040CU) & 1U) != 0U) { /* CLOCK HFCLKSTAT: running from the crystal */
++    s_pwr.hfxo++;
++  }
++#ifdef CONFIG_SENSOR_PPG_HRS3603
++  if (hrs3603_is_on()) {
++    s_pwr.hr++;
++  }
++#endif
++}
++
++#ifdef CONFIG_BOARD_ROCK_DCDC
++/*
++ * The DC/DC converter instead of the LDO: about half the CPU and radio current. The stock firmware
++ * turns it on at the start of main(). Here well after boot, so that should it misbehave the watch
++ * still starts, and BTN1 held at start still reaches the bootloader.
++ */
++#define DCDC_AFTER_TICKS (20000U / ESCAPE_TICK_MS)
++
++static void prv_dcdc(void) {
++  static uint8_t s_n;
++
++  if (s_n < DCDC_AFTER_TICKS && ++s_n == DCDC_AFTER_TICKS) {
++    pbl_writel(1U, 0x40000578U); /* POWER DCDCEN (REG1) */
++  }
++}
++#endif
++
++static void prv_escape_tick(struct pbl_timer *timer) {
++  prv_power_sample();
++#ifdef CONFIG_BOARD_ROCK_DCDC
++  prv_dcdc();
++#endif
++  /* Charger plug/unplug within ~1 s (the battery service samples only once a minute). */
++  static uint8_t s_chg_div;
++
++  if (++s_chg_div >= (1000U / ESCAPE_TICK_MS)) {
++    s_chg_div = 0U;
++    if (prv_charging() != s_charging) {
++      pbl_sys_work_call_high_from_isr(prv_charger_work, nullptr);
++    }
++  }
++
++  if ((pbl_readl(P0_BASE + P0_IN) & (1U << 26)) != 0U) {
++#ifdef CONFIG_BOARD_ROCK_DIAG
++    static bool s_seen;
++
++    if (!s_seen) {
++      s_seen = true;
++      pbl_diag_mark(0xB7100001U); /* escape saw BTN1 pressed */
++    }
++#endif
++    s_held_ms += ESCAPE_TICK_MS;
++    if (s_held_ms >= ESCAPE_HOLD_MS) {
++      prv_reboot_to_dfu(1U);
++    }
++  } else {
++    s_held_ms = 0U;
++  }
++#ifdef CONFIG_BOARD_ROCK_DIAG
++  s_up_ms += ESCAPE_TICK_MS;
++  if (!rock_boot_done && s_up_ms >= BOOT_DEADLINE_MS) {
++    prv_reboot_to_dfu(2U);
++  }
++#endif
++  pbl_timer_start(timer, PBL_MSEC(ESCAPE_TICK_MS));
++}
++
++#ifdef CONFIG_BOARD_ROCK_DIAG
++/*
++ * Independent heartbeat on TIMER4 (HFCLK), zero latency: kernel critical sections (BASEPRI) do not
++ * mask it, only PRIMASK does. Every 250 ms: BTN1 held 6 s -> DfuTarg; 50 s after start -> DfuTarg
++ * (before the 60 s watchdog). Every 4 s logs 4B00nnnn, RTC1 COUNTER, LFCLKSTAT, CC0, COMPARE0,
++ * IABR0, ISPR0, SHCSR, BASEPRI<<8|PRIMASK, PSP, thread PC, thread LR: where a hang sits.
++ */
++#define T4 0x4001B000U /* TIMER4 (0x4001A000 is TIMER3) */
++static uint32_t s_hb, s_hb_held;
++
++PBL_IRQ_DIRECT(TIMER4, 0, PBL_IRQ_ZERO_LATENCY) {
++  pbl_writel(0U, T4 + 0x140U); /* EVENTS_COMPARE[0] */
++  (void)pbl_readl(T4 + 0x140U);
++  s_hb++;
++  if ((s_hb & 15U) == 0U) { /* every 4 s: where is the interrupted code, and what masks what */
++    uint32_t psp, basepri, primask;
++
++    __asm volatile("mrs %0, psp\n mrs %1, basepri\n mrs %2, primask"
++                   : "=r"(psp), "=r"(basepri), "=r"(primask));
++    pbl_diag_mark(0x4B000000U | (s_hb >> 4));
++    pbl_diag_mark(pbl_readl(0x40011504U)); /* RTC1 COUNTER */
++    pbl_diag_mark(pbl_readl(0x40000418U)); /* LFCLKSTAT */
++    pbl_diag_mark(pbl_readl(0x40011540U)); /* RTC1 CC[0] */
++    pbl_diag_mark(pbl_readl(0x40011140U)); /* RTC1 EVENTS_COMPARE[0] */
++    pbl_diag_mark(pbl_readl(0xE000E300U)); /* NVIC IABR0: active IRQs (bit 17 = RTC1) */
++    pbl_diag_mark(pbl_readl(0xE000E200U)); /* NVIC ISPR0: pending IRQs */
++    pbl_diag_mark(pbl_readl(0xE000ED24U)); /* SHCSR: active system handlers */
++    pbl_diag_mark((basepri << 8) | primask);
++    pbl_diag_mark(psp);
++    if (psp >= 0x20000000U && psp + 32U <= 0x20040000U) {
++      pbl_diag_mark(((const uint32_t *)psp)[6]); /* thread PC */
++      pbl_diag_mark(((const uint32_t *)psp)[5]); /* thread LR */
++    }
++  }
++  s_hb_held = ((pbl_readl(P0_BASE + P0_IN) & (1U << 26)) != 0U) ? s_hb_held + 1U : 0U;
++  if (s_hb_held >= 24U) {
++    prv_reboot_to_dfu(6U);
++  }
++  if (s_hb >= 200U) {
++    prv_reboot_to_dfu(5U);
++  }
++}
++
++static void prv_heartbeat_start(void) {
++  pbl_writel(0U, T4 + 0x504U);       /* MODE timer */
++  pbl_writel(3U, T4 + 0x508U);       /* BITMODE 32 */
++  pbl_writel(4U, T4 + 0x510U);       /* PRESCALER: 1 MHz */
++  pbl_writel(250000U, T4 + 0x540U);  /* CC[0]: 250 ms */
++  pbl_writel(1U, T4 + 0x200U);       /* SHORTS COMPARE0_CLEAR */
++  pbl_writel(1U << 16, T4 + 0x304U); /* INTENSET COMPARE0 */
++  pbl_writel(1U, T4 + 0x00CU);       /* CLEAR */
++  pbl_writel(1U, T4 + 0x000U);       /* START */
++  pbl_irq_enable(PBL_IRQN(TIMER4));
++  pbl_diag_mark(0x4B5A0001U);
++}
++#endif
++
++/* Started as soon as the tick source (the rtc1 clock event) is up: before the drivers that have
++ * hung so far. */
++void pbl_board_device_ready(const struct pbl_device *dev) {
++  if (!s_escape_started && dev == &SYSTEM_CLOCKEVENT->dev) {
++    s_escape_started = true;
++#ifdef CONFIG_BOARD_ROCK_DIAG
++    pbl_diag_mark(0xE5C00001U); /* escape timer started */
++    prv_heartbeat_start();
++#endif
++    pbl_idle_hook_set_times(PBL_IDLE_HOOK(rock_power), 1U, 0U);
++    pbl_timer_init(&s_escape_timer, prv_escape_tick);
++    pbl_timer_start(&s_escape_timer, PBL_MSEC(ESCAPE_TICK_MS));
++  }
++}
++
+diff --git a/boards/rock/rock.dts b/boards/rock/rock.dts
+new file mode 100644
+index 0000000000000000000000000000000000000000..41a9f26fe3d5951264f526d8030321f00830dd02
+--- /dev/null
++++ b/boards/rock/rock.dts
+@@ -0,0 +1,252 @@
++// SPDX-FileCopyrightText: 2026 Kospet Rock port contributors
++// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++//
++// Kospet Rock / C16 (nRF52840). Pins from the working Espruino port
++// (C16 Open, firmware/board/C16.py, hardware-verified there).
++
++/dts-v1/;
++
++#include "nordic/nrf52840-qiaa.dtsi"
++
++#include <dt-bindings/input/input.h>
++
++/ {
++	model = "Kospet Rock";
++
++	compatible = "kospet,rock", "nordic,nrf52840";
++
++	// TODO(rock): the Rock has no 32.768 kHz crystal (Espruino and the boot
++	// probe run LFCLK from the internal RC). The nRF52 clock driver only
++	// supports the crystal yet; it needs the calibrated-RC source.
++	lfxo: clock-32768 {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <32768>;
++	};
++
++	battery: battery {
++		compatible = "simple-battery";
++		constant-charge-voltage-max-microvolt = <4200000>;
++	};
++
++	// Motor on P0.06, active low. P0.07 high powers it and the I2C sensors; board
++	// early init already drives it high (rock.c), before the I2C bus comes up.
++	vibe: vibrator {
++		compatible = "gpio-vibrator";
++		enable-gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
++		power-gpios = <&gpio0 7 GPIO_ACTIVE_HIGH>;
++	};
++
++	backlight: backlight {
++		compatible = "pwm-backlight";
++		pwms = <&pwm0 0 3906250 0>;
++	};
++
++	buttons: gpio-keys {
++		compatible = "gpio-keys";
++
++		// Two buttons cover Pebble's four: short press scrolls, a 0.5 s hold clicks Select/Back
++		// (user choice 2026-11-18). Touch adds tap = Select, swipes = scroll/Back.
++		// Case label "BACK" (Espruino BTN2, D46): active high, pull-down.
++		button-down {
++			label = "Down";
++			gpios = <&gpio1 14 (GPIO_ACTIVE_HIGH | GPIO_PULL_DOWN)>;
++			linux,code = <KEY_DOWN>;
++			hold-code = <KEY_BACK>;
++			/* 1.5 s: Hold Down; 2.5 s: Hold Back (drivers/input/gpio_keys.c) */
++			long-code = <KEY_DOWN>;
++			longer-code = <KEY_BACK>;
++			debounce-interval = <40>;
++		};
++
++		// Case label "POWER" (Espruino BTN1, D26): active high, pull-down.
++		button-up {
++			label = "Up";
++			gpios = <&gpio0 26 (GPIO_ACTIVE_HIGH | GPIO_PULL_DOWN)>;
++			linux,code = <KEY_UP>;
++			hold-code = <KEY_SELECT>;
++			/* 1.5 s: Hold Up */
++			long-code = <KEY_UP>;
++			debounce-interval = <40>;
++			/* wakes the watch after Settings > Shut Down (nRF52 System OFF) */
++			wakeup-source;
++		};
++	};
++};
++
++/* MBR + S140 6.0.0 (never enabled) end at 0x26000, the Espruino SDK15 DFU bootloader starts at
++ * 0xf8000: PebbleOS is an application-only DFU image between them. It must end below 0xf5000,
++ * where Espruino keeps its storage (scripts/check_rock_ram_layout.py). */
++&internal_flash {
++	partitions {
++		compatible = "fixed-partitions";
++		#address-cells = <1>;
++		#size-cells = <1>;
++
++		partition@26000 {
++			label = "code";
++			reg = <0x26000 0xd2000>;
++		};
++	};
++};
++
++&clock {
++	clocks = <&hfxo>, <&lfxo>;
++	clock-names = "hfxo", "lfxo";
++};
++
++// Shared sensor bus: CST816S touch 0x15, SC7A20 accelerometer 0x18 (INT1 P0.16), HRS3603 0x44.
++&i2c1 {
++	clock-frequency = <100000>;
++	scl-gpios = <&gpio0 14 GPIO_PULL_UP>;
++	sda-gpios = <&gpio0 15 GPIO_PULL_UP>;
++	status = "okay";
++
++	sc7a20: accelerometer@18 {
++		compatible = "silan,sc7a20";
++		reg = <0x18>;
++		/* Watch frame, as the Rock's Espruino port: x = -y, y = -x, z = -z */
++		mount-matrix = "0", "-1", "0",
++			       "-1", "0", "0",
++			       "0", "0", "-1";
++		/* INT1: double tap */
++		interrupt-parent = <&gpio0>;
++		interrupts = <16 IRQ_TYPE_EDGE_RISING>;
++	};
++
++	/* FIFO-threshold INT on P1.08: the stock firmware arms GPIO 40 when it starts heart rate
++	 * (FUN_0002e898(40)); polarity unknown, so both edges (the driver takes one batch per pair).
++	 * Not seen within 3 s, the driver polls instead. */
++	ppg: heart-rate@44 {
++		compatible = "tyhx,hrs3603";
++		reg = <0x44>;
++		interrupt-parent = <&gpio1>;
++		interrupts = <8 IRQ_TYPE_EDGE_BOTH>;
++	};
++
++	touchscreen: touchscreen@15 {
++		compatible = "hynitron,cst816s";
++		reg = <0x15>;
++		interrupt-parent = <&gpio1>;
++		interrupts = <0 IRQ_TYPE_EDGE_FALLING>;
++		reset-gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;
++		touchscreen-size-x = <240>;
++		touchscreen-size-y = <280>;
++	};
++};
++
++// 8 MiB SPI NOR on the nRF52840 QSPI pins (Espruino: CS D17, SCK D19,
++// MOSI D20, MISO D21, WP D22, HOLD D23). Single-line until the chip's quad
++// mode is verified. NOTE: Espruino keeps its Storage in this same chip,
++// in the first 2 MiB.
++&qspi {
++	sck-gpios = <&gpio0 19 0>;
++	cs-gpios = <&gpio0 17 0>;
++	io-gpios = <&gpio0 20 0>, <&gpio0 21 0>, <&gpio0 22 0>, <&gpio0 23 0>;
++	status = "okay";
++
++	flash0: flash@0 {
++		/* unidentified 8 MiB part: the generic description, SFDP geometry */
++		compatible = "jedec,spi-nor";
++		reg = <0>;
++		spi-max-frequency = <8000000>;
++		spi-rx-bus-width = <1>;
++		spi-tx-bus-width = <1>;
++
++		partitions {
++			compatible = "fixed-partitions";
++			#address-cells = <1>;
++			#size-cells = <1>;
++
++			/* 0..0x1fffff belongs to the Rock's Espruino firmware (its Storage), so that both systems
++			 * keep their data when the watch is switched between them: nothing here may use it. */
++
++			partition@200000 {
++				label = "system-resources-bank-0";
++				reg = <0x200000 0x100000>;
++			};
++
++			partition@300000 {
++				label = "system-resources-bank-1";
++				reg = <0x300000 0x40000>;
++			};
++
++			/* Required by the update code, but not used on this board: updates come through the Nordic
++			 * bootloader. An update over the Pebble protocol is too large for the slot and refused. */
++			partition@340000 {
++				label = "safe-firmware";
++				reg = <0x340000 0x80000>;
++			};
++
++			partition@3c0000 {
++				label = "firmware-slot-1";
++				reg = <0x3c0000 0x3f000>;
++			};
++
++			partition@3ff000 {
++				label = "mfg-info";
++				reg = <0x3ff000 0x1000>;
++			};
++
++			partition@400000 {
++				label = "filesystem";
++				reg = <0x400000 0x3c0000>;
++			};
++
++			partition@7c0000 {
++				label = "debug-db";
++				reg = <0x7c0000 0x20000>;
++			};
++
++			partition@7fd000 {
++				label = "mfg-results";
++				reg = <0x7fd000 0x1000>;
++			};
++
++			partition@7fe000 {
++				label = "mfg-battery-state";
++				reg = <0x7fe000 0x1000>;
++			};
++
++			partition@7ff000 {
++				label = "shared-prf-storage";
++				reg = <0x7ff000 0x1000>;
++			};
++		};
++	};
++};
++
++&spi3 {
++	sck-gpios = <&gpio1 13 0>;
++	mosi-gpios = <&gpio1 12 0>;
++	cs-gpios = <&gpio0 3 GPIO_ACTIVE_LOW>;
++	status = "okay";
++
++	display: display@0 {
++		compatible = "sitronix,st7789v";
++		reg = <0>;
++		/* 32 MHz on SPIM3 with high-drive SCK/MOSI (drivers/spi/nrf5.c), as the Rock's Espruino port */
++		spi-max-frequency = <32000000>;
++		dc-gpios = <&gpio1 15 GPIO_ACTIVE_HIGH>;
++		reset-gpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
++		y-offset = <24>;
++	};
++};
++
++&pwm0 {
++	out-gpios = <&gpio0 12 0>;
++	status = "okay";
++};
++
++// The system timer, which keeps running in every sleep mode
++&rtc1 {
++	status = "okay";
++};
++
++&rtc1_timer {
++	status = "okay";
++};
++
++&temp {
++	status = "okay";
++};
+diff --git a/boards/rock/rock.h b/boards/rock/rock.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f82b904969bb309dfd406f8a508d359c6664a5a9
+--- /dev/null
++++ b/boards/rock/rock.h
+@@ -0,0 +1,21 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include <stdint.h>
++
++#include <pbl/drivers/power/charger/driver.h>
++
++/* Battery voltage (AIN6) and charge status (P0.08) as a charger, boards/rock/rock.c */
++extern const struct pbl_charger rock_charger;
++
++/** Since the last call: CPU not idle, wake-ups, share of time on the HF crystal and with the
++ * heart rate sensor on. */
++struct rock_power_stats {
++  uint16_t cpu_permille;
++  uint16_t wakes_per_s;
++  uint8_t hfxo_percent;
++  uint8_t hr_percent;
++};
++void rock_power_stats(struct rock_power_stats *out);
+diff --git a/boards/rock/rock.yml b/boards/rock/rock.yml
+new file mode 100644
+index 0000000000000000000000000000000000000000..e65069a7a6682b13eedb4c5e316aa60a547e941c
+--- /dev/null
++++ b/boards/rock/rock.yml
+@@ -0,0 +1,5 @@
++# SPDX-FileCopyrightText: 2026 Kospet Rock port contributors
++# SPDX-License-Identifier: Apache-2.0
++
++runners:
++  - nrfutil
+diff --git a/boards/rock/roles.yml b/boards/rock/roles.yml
+new file mode 100644
+index 0000000000000000000000000000000000000000..f3faf903b9029f9f45d35dbf1569e7ef6c8c18ad
+--- /dev/null
++++ b/boards/rock/roles.yml
+@@ -0,0 +1,21 @@
++# SPDX-FileCopyrightText: 2026 Kospet Rock port contributors
++# SPDX-License-Identifier: Apache-2.0
++
++display: display
++backlight: backlight
++flash: flash0
++touch: touchscreen
++accel: sc7a20
++haptics: vibe
++die_temp: temp
++battery: battery
++watchdog: wdt
++rng: rng
++socinfo: ficr
++system_clocksource: rtc1_timer
++system_clockevent: rtc1_timer
++reset_cause: clock
++ppg: ppg
++charger:
++  symbol: "&rock_charger"
++  include: rock/rock.h
+diff --git a/soc/nordic/nrf52/Kconfig b/soc/nordic/nrf52/Kconfig
+index 5b21bb10ff7e7679de7c510874d6dbe5f88a17e8..6a622c78e318dc986da5eba6b7ac22cc80d8d881 100644
+--- a/soc/nordic/nrf52/Kconfig
++++ b/soc/nordic/nrf52/Kconfig
+@@ -6,7 +6,9 @@ config SOC_NRF52
+     select SOC_FAMILY_NRF
+     select CPU_CORTEX_M4
+     select CPU_HAS_FPU
+-    select FLASH_IDLE_PM if FLASH && CPU_IDLE
++    # Kospet Rock: only in the experimental build; its boot froze in an earlier flash power-down
++    # at idle (2026-11-17, before the LFRC fix that was the likely cause).
++    select FLASH_IDLE_PM if FLASH && CPU_IDLE && (!BOARD_ROCK || BOARD_ROCK_FLASH_IDLE_PM)
+     select SOC_HAS_POWER_OFF
+     select SOC_HAS_UNIQUE_ID
+     help
+@@ -21,4 +23,12 @@ config SOC_NRF52_RESET_PIN
+     help
+       P0 pin of the reset input, connected through UICR PSELRESET.
+ 
++config SOC_NRF52_UICR_FIXUP
++    bool "Fix up UICR at boot (NFC pins to GPIO, reset pin)"
++    default y
++    help
++      Rewrite UICR on first boot so that the NFC pins are GPIOs and
++      SOC_NRF52_RESET_PIN is the reset pin, then reboot. Boards whose UICR
++      must not change (e.g. a third-party bootloader's) say n.
++
+ endif # SOC_NRF52
+diff --git a/soc/nordic/nrf52/hardware/nrf52_clock.h b/soc/nordic/nrf52/hardware/nrf52_clock.h
+index 58e1de1e45eb211e3c932458f129a076abdb0c45..860bbd836981a23eaa95e46f56e0085d34222f87 100644
+--- a/soc/nordic/nrf52/hardware/nrf52_clock.h
++++ b/soc/nordic/nrf52/hardware/nrf52_clock.h
+@@ -14,6 +14,7 @@
+ #define NRF52_CLOCK_EVENTS_HFCLKSTARTED_OFFSET 0x0100
+ #define NRF52_CLOCK_EVENTS_LFCLKSTARTED_OFFSET 0x0104
+ #define NRF52_CLOCK_HFCLKSTAT_OFFSET           0x040C
++#define NRF52_CLOCK_LFCLKRUN_OFFSET            0x0414
+ #define NRF52_CLOCK_LFCLKSTAT_OFFSET           0x0418
+ #define NRF52_CLOCK_LFCLKSRC_OFFSET            0x0518
+ 
+diff --git a/soc/nordic/nrf52/init.c b/soc/nordic/nrf52/init.c
+index 2069c33010f1f36634d51f41f89dd176db11b4d5..cf242686f3e7fd81d061f36a21dbf205be8fb2f0 100644
+--- a/soc/nordic/nrf52/init.c
++++ b/soc/nordic/nrf52/init.c
+@@ -5,6 +5,7 @@
+ #include <stdint.h>
+ 
+ #include <pbl/devicetree/regs.h>
++#include <pbl/kernel/compiler.h>
+ #include <pbl/kernel/init.h>
+ #include <pbl/kernel/mmio.h>
+ #include <pbl/kernel/reboot.h>
+@@ -15,7 +16,7 @@
+ #include <hardware/nrf52_nvmc.h>
+ #include <hardware/nrf52_uicr.h>
+ 
+-static void prv_uicr_write(uint32_t val, uintptr_t offset) {
++[[maybe_unused]] static void prv_uicr_write(uint32_t val, uintptr_t offset) {
+   pbl_writel(NVMC_CONFIG_WEN_WEN, PBL_DT_REG_NVMC + NRF52_NVMC_CONFIG_OFFSET);
+   pbl_writel(val, PBL_DT_REG_UICR + offset);
+   while ((pbl_readl(PBL_DT_REG_NVMC + NRF52_NVMC_READY_OFFSET) & NVMC_READY_READY) == 0U) {
+@@ -47,7 +48,7 @@ static void prv_approtect_init(void) {
+              PBL_DT_REG_CLOCK + NRF52_APPROTECT_DISABLE_OFFSET);
+ }
+ 
+-static bool prv_reset_pin_connected(void) {
++[[maybe_unused]] static bool prv_reset_pin_connected(void) {
+   for (unsigned int i = 0U; i < 2U; i++) {
+     if ((pbl_readl(PBL_DT_REG_UICR + NRF52_UICR_PSELRESET_OFFSET(i)) &
+          UICR_PSELRESET_DISCONNECTED) != 0U) {
+@@ -59,6 +60,7 @@ static bool prv_reset_pin_connected(void) {
+ }
+ 
+ static void prv_uicr_init(void) {
++#ifdef CONFIG_SOC_NRF52_UICR_FIXUP
+   uint32_t nfcpins = pbl_readl(PBL_DT_REG_UICR + NRF52_UICR_NFCPINS_OFFSET);
+   if ((nfcpins & UICR_NFCPINS_PROTECT_NFC) != 0U) {
+     prv_uicr_write(nfcpins & ~UICR_NFCPINS_PROTECT_NFC, NRF52_UICR_NFCPINS_OFFSET);
+@@ -70,12 +72,20 @@ static void prv_uicr_init(void) {
+     prv_uicr_write(CONFIG_SOC_NRF52_RESET_PIN, NRF52_UICR_PSELRESET_OFFSET(1));
+     pbl_reboot_emergency();
+   }
++#endif
++}
++
++// Board hook run first thing at boot, before any driver: pins that must be driven before the buses
++// come up (Kospet Rock: sensor power).
++PBL_WEAK void pbl_board_early_init(void) {
+ }
+ 
+ void pbl_soc_early_init(void) {
+   // The CPU runs at 64 MHz, from HFCLK
+   pbl_cycles_per_sec_set(64000000U);
+ 
++  pbl_board_early_init();
++
+   prv_approtect_init();
+   prv_uicr_init();
+ 
+diff --git a/third_party/nimble/transport/CMakeLists.txt b/third_party/nimble/transport/CMakeLists.txt
+index 62d2f57b3e382b48b72d49016a9da5c172da1cb6..5abc5e9bb35835ed99a9e343bbfc4916c25d82d9 100644
+--- a/third_party/nimble/transport/CMakeLists.txt
++++ b/third_party/nimble/transport/CMakeLists.txt
+@@ -4,6 +4,7 @@
+ pbl_library()
+ pbl_library_sources_ifdef(CONFIG_NIMBLE_HCI_DRIVER hci_alloc.c hci_driver.c)
+ pbl_library_sources_ifdef(CONFIG_NIMBLE_HCI_FAKE hci_fake.c)
++pbl_library_sources_ifdef(CONFIG_NIMBLE_ID_ADDR_NRF5X_SECOND id_addr_nrf5x_second.c)
+ pbl_library_sources_ifdef(CONFIG_NIMBLE_ID_ADDR_POSIX id_addr_posix.c)
+ pbl_library_sources_ifdef(CONFIG_NIMBLE_ID_ADDR_QEMU id_addr_qemu.c)
+ pbl_host_sources_ifdef(CONFIG_NIMBLE_ID_ADDR_POSIX id_addr_posix_bottom.c)
+diff --git a/third_party/nimble/transport/Kconfig b/third_party/nimble/transport/Kconfig
+index 6f69f5db1b9dad518355b5206dd04d75ef318800..3396103e5ba0fd5109248c7c8455fb122243b5ba 100644
+--- a/third_party/nimble/transport/Kconfig
++++ b/third_party/nimble/transport/Kconfig
+@@ -99,6 +99,16 @@ config NIMBLE_ID_ADDR_POSIX
+       Random static address given on the command line, with -a ADDRESS.
+       The controller's address is used if none is given.
+ 
++config NIMBLE_ID_ADDR_NRF5X_SECOND
++    bool "nRF5x factory address + 2"
++    depends on NIMBLE_DRIVER_NRF5X
++    select NIMBLE_ID_ADDR
++    help
++      For a watch that also runs other firmware, which uses the factory
++      address (and its Nordic bootloader that address + 1): phones keep
++      one bonding per address, so that with the same one each firmware's
++      pairing replaces the other's.
++
+ endchoice
+ 
+ config NIMBLE_ID_ADDR
+diff --git a/third_party/nimble/transport/id_addr_nrf5x_second.c b/third_party/nimble/transport/id_addr_nrf5x_second.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..9726ceac1b462584b9abe206d3bacbc5751862f3
+--- /dev/null
++++ b/third_party/nimble/transport/id_addr_nrf5x_second.c
+@@ -0,0 +1,18 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#include <errno.h>
++
++#include <pbl/bluetooth/id_addr.h>
++
++#include <controller/ble_hw.h>
++
++int pbl_bt_id_addr_get(ble_addr_t *addr) {
++  if (ble_hw_get_static_addr(addr) != 0) {
++    return -ENOENT;
++  }
++
++  addr->val[0] += 2U; /* wraps, as the bootloader's + 1 does */
++
++  return 0;
++}
+diff --git a/tools/cmake/kconfig.py b/tools/cmake/kconfig.py
+index 8f17afb9ab8914bbb3e3c72440f8d8cf75c341c4..3b60e927695c085481c266e984d6d3584833c7fb 100755
+--- a/tools/cmake/kconfig.py
++++ b/tools/cmake/kconfig.py
+@@ -201,7 +201,12 @@ def main():
+     for name in names:
+         app_conf = os.path.join(appdir, name)
+         if os.path.exists(app_conf):
++            # A board's own settings may turn off what prj.conf enables for
++            # every board, e.g. a sensor the board does not have.
++            board_conf = name.startswith("boards")
++            kconf.warn_assign_override = not board_conf
+             kconf.load_config(app_conf, replace=False)
++            kconf.warn_assign_override = True
+             sources.append(app_conf)
+ 
+     # An interactively edited configuration, kept across reconfigurations. It

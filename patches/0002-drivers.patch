@@ -1,0 +1,4286 @@
+diff --git a/drivers/base/device.c b/drivers/base/device.c
+index 9d5839cedc7d49a01392df66ab2e96d70f8d69f4..78c0d2fe2fea84f69ef19270912a0a69a73d7747 100644
+--- a/drivers/base/device.c
++++ b/drivers/base/device.c
+@@ -6,6 +6,7 @@
+ #include <string.h>
+ 
+ #include <pbl/device.h>
++#include <pbl/kernel/compiler.h>
+ #include <pbl/kernel/assert.h>
+ #include <pbl/logging/logging.h>
+ 
+@@ -43,6 +44,9 @@ static int prv_init_deps(const struct pbl_device *dev) {
+   return 0;
+ }
+ 
++PBL_WEAK void pbl_board_device_ready(const struct pbl_device *dev) {
++}
++
+ int pbl_device_init(const struct pbl_device *dev) {
+   struct pbl_device_state *state = dev->state;
+   int res;
+@@ -68,6 +72,9 @@ int pbl_device_init(const struct pbl_device *dev) {
+ 
+   state->res = (int16_t)res;
+   state->status = (res == 0) ? PBL_DEVICE_READY : PBL_DEVICE_FAILED;
++  if (res == 0) {
++    pbl_board_device_ready(dev);
++  }
+ 
+   return res;
+ }
+diff --git a/drivers/clk/Kconfig.nrf52 b/drivers/clk/Kconfig.nrf52
+index cbd10d59b2efac1a586310934d8fab3a03b14f0d..74f2f64de4c65deb28777a08471fab7f3059be40 100644
+--- a/drivers/clk/Kconfig.nrf52
++++ b/drivers/clk/Kconfig.nrf52
+@@ -7,3 +7,16 @@ config CLK_NRF52
+     depends on DT_HAS_NORDIC_NRF52832_CLOCK_ENABLED
+     help
+       HFCLK and LFCLK of the Nordic nRF52, from their crystal oscillators.
++
++config CLK_NRF52_LFCLK_RC
++    bool "LFCLK from the calibrated RC oscillator"
++    depends on CLK_NRF52
++    help
++      Run LFCLK from the internal RC oscillator, calibrated against the
++      HFXO, for boards without a 32.768 kHz crystal. Set the BLE sleep
++      clock accuracy to 500 ppm (NIMBLE_BLE_LL_SCA).
++
++config CLK_NRF52_LFCLK_RC_CAL_INTERVAL_S
++    int "RC calibration interval, in seconds"
++    default 8
++    depends on CLK_NRF52_LFCLK_RC
+diff --git a/drivers/clk/nrf52.c b/drivers/clk/nrf52.c
+index 5c5e8b98db6d013b4f5a951628fd6e64d1bf4ab3..b93b03a5850bb890e0876a77f98486506124f040 100644
+--- a/drivers/clk/nrf52.c
++++ b/drivers/clk/nrf52.c
+@@ -5,8 +5,11 @@
+ 
+ #include <pbl/devicetree.h>
+ #include <pbl/drivers/clk/nrf52.h>
++#include <pbl/kernel/delay.h>
+ #include <pbl/kernel/idle.h>
+ #include <pbl/kernel/mmio.h>
++#include <pbl/kernel/timer.h>
++#include <pbl/kernel/work.h>
+ #include <pbl/util/misc.h>
+ 
+ #include <hardware/nrf52_clock.h>
+@@ -23,6 +26,22 @@
+ 
+ static struct pbl_idle_latency_request s_hfxo_latency;
+ 
++#ifdef CONFIG_CLK_NRF52_LFCLK_RC
++/* Boards without a 32.768 kHz crystal (Kospet Rock) run LFCLK from the internal RC oscillator,
++ * calibrated against the HFXO at start and then periodically (nRF52840 PS: CLOCK calibration).
++ * Uncalibrated it is off by up to 2 %; calibrated within 500 ppm, the BLE sleep clock accuracy
++ * to configure (NIMBLE_BLE_LL_SCA). */
++#define NRF52_CLOCK_TASKS_CAL_OFFSET   0x010U
++#define NRF52_CLOCK_EVENTS_DONE_OFFSET 0x10CU
++#define LFCLKSRC_RC                    0U
++#define LFCLKSTAT_RC_RUNNING           CLOCK_LFCLKSTAT_STATE
++#define CAL_TIMEOUT_MS                 60U /* a calibration takes about 17 ms */
++
++static const struct pbl_clk_nrf52 *s_rc_clock;
++static struct pbl_timer s_cal_timer;
++static bool s_cal_pending; /* a calibration still holds the HFXO */
++#endif
++
+ static const struct pbl_clk_nrf52 *prv_clock(const struct pbl_clk_controller *ctrl) {
+   return PBL_CONTAINER_OF(ctrl, const struct pbl_clk_nrf52, ctrl);
+ }
+@@ -35,16 +54,57 @@ static inline void prv_putreg(const struct pbl_clk_nrf52 *clock, uint32_t offset
+   pbl_writel(value, clock->base + offset);
+ }
+ 
+-static void prv_start(const struct pbl_clk_nrf52 *clock, uint32_t task, uint32_t event) {
++static int prv_start(const struct pbl_clk_nrf52 *clock, uint32_t task, uint32_t event) {
++  int ret;
++
+   prv_putreg(clock, event, 0U);
+   prv_putreg(clock, task, 1U);
+-  // TODO: time out and fall back to the calibrated RC for LFCLK, which needs a runtime BLE SCA.
+-  // Until then, the bootloader's watchdog reboots if a crystal does not start.
+-  while (prv_getreg(clock, event) == 0U) {
+-  }
++  /* Bounded: an unbounded spin here in a high-priority thread (the RC calibration work) starves
++   * every lower-priority thread (Kospet Rock diag: boot froze ~100 ms after LFCLK start). */
++  ret = PBL_POLL_BUSY_US(prv_getreg(clock, event) != 0U, 10, 100000U);
+   prv_putreg(clock, event, 0U);
++
++  return ret;
+ }
+ 
++#ifdef CONFIG_CLK_NRF52_LFCLK_RC
++static void prv_rc_calibrate(void *data) {
++  const struct pbl_clk_nrf52 *clock = s_rc_clock;
++  const struct pbl_clk hfclk = PBL_CLK(&clock->ctrl, NRF52_CLK_HFCLK);
++  int ret;
++
++  /* HFCLK is use-counted: requesting it here never turns it off under the radio. One that did not
++   * finish in time last round still has its request: taking another would keep the HFXO on for
++   * good. */
++  ret = s_cal_pending ? 0 : pbl_clk_enable(&hfclk);
++  if (ret == 0) {
++    if (!s_cal_pending) {
++      prv_putreg(clock, NRF52_CLOCK_EVENTS_DONE_OFFSET, 0U);
++      prv_putreg(clock, NRF52_CLOCK_TASKS_CAL_OFFSET, 1U);
++      s_cal_pending = true;
++    }
++    for (uint32_t ms = 0U; ms < CAL_TIMEOUT_MS; ms += 2U) {
++      if (prv_getreg(clock, NRF52_CLOCK_EVENTS_DONE_OFFSET) != 0U) {
++        break;
++      }
++      pbl_sleep_ms(2); /* the CPU idles meanwhile */
++    }
++    /* Never stop the HFXO under a calibration that has not finished: that leaves the LFRC
++     * calibration stuck, and the RTC and watchdog with it (Nordic DevZone 113429). */
++    if (prv_getreg(clock, NRF52_CLOCK_EVENTS_DONE_OFFSET) != 0U) {
++      prv_putreg(clock, NRF52_CLOCK_EVENTS_DONE_OFFSET, 0U);
++      s_cal_pending = false;
++      (void)pbl_clk_disable(&hfclk);
++    }
++  }
++  pbl_timer_start(&s_cal_timer, PBL_SEC(CONFIG_CLK_NRF52_LFCLK_RC_CAL_INTERVAL_S));
++}
++
++static void prv_cal_timer_cb(struct pbl_timer *timer) {
++  pbl_sys_work_call_high_from_isr(prv_rc_calibrate, nullptr);
++}
++#endif
++
+ static int prv_enable(const struct pbl_clk_controller *ctrl, uint32_t id) {
+   const struct pbl_clk_nrf52 *clock = prv_clock(ctrl);
+ 
+@@ -53,16 +113,40 @@ static int prv_enable(const struct pbl_clk_controller *ctrl, uint32_t id) {
+       pbl_idle_latency_request_add(&s_hfxo_latency, HFXO_WAKE_LATENCY_US);
+       if ((prv_getreg(clock, NRF52_CLOCK_HFCLKSTAT_OFFSET) & HFCLKSTAT_XTAL_RUNNING) !=
+           HFCLKSTAT_XTAL_RUNNING) {
+-        prv_start(clock, NRF52_CLOCK_TASKS_HFCLKSTART_OFFSET,
+-                  NRF52_CLOCK_EVENTS_HFCLKSTARTED_OFFSET);
++        return prv_start(clock, NRF52_CLOCK_TASKS_HFCLKSTART_OFFSET,
++                         NRF52_CLOCK_EVENTS_HFCLKSTARTED_OFFSET);
+       }
+       return 0;
+     case NRF52_CLK_LFCLK:
++#ifdef CONFIG_CLK_NRF52_LFCLK_RC
++      /* LFCLKSTAT also reads "RC running" when only the watchdog forces the LFRC on (it runs
++       * from reset on the Rock): the RTCs then do not count (hardware, diag build 2026-11-17).
++       * LFCLKRUN tells whether LFCLKSTART was triggered. */
++      if (prv_getreg(clock, NRF52_CLOCK_LFCLKRUN_OFFSET) == 0U ||
++          (prv_getreg(clock, NRF52_CLOCK_LFCLKSTAT_OFFSET) & LFCLKSTAT_MASK) !=
++              LFCLKSTAT_RC_RUNNING) {
++        prv_putreg(clock, NRF52_CLOCK_LFCLKSRC_OFFSET, LFCLKSRC_RC);
++        prv_putreg(clock, NRF52_CLOCK_EVENTS_LFCLKSTARTED_OFFSET, 0U);
++        prv_putreg(clock, NRF52_CLOCK_TASKS_LFCLKSTART_OFFSET, 1U);
++        /* The LFRC starts within ~600 us; bounded so a missing event cannot hang the boot. */
++        (void)PBL_POLL_BUSY_US(
++            prv_getreg(clock, NRF52_CLOCK_EVENTS_LFCLKSTARTED_OFFSET) != 0U, 10, 100000U);
++        prv_putreg(clock, NRF52_CLOCK_EVENTS_LFCLKSTARTED_OFFSET, 0U);
++      }
++      if (s_rc_clock == nullptr) {
++        /* First calibration from the work queue: it needs the HFXO, enabled through the
++         * controller this call holds. */
++        s_rc_clock = clock;
++        pbl_timer_init(&s_cal_timer, prv_cal_timer_cb);
++        pbl_timer_start(&s_cal_timer, PBL_MSEC(100));
++      }
++      return 0;
++#endif
+       if ((prv_getreg(clock, NRF52_CLOCK_LFCLKSTAT_OFFSET) & LFCLKSTAT_MASK) !=
+           LFCLKSTAT_XTAL_RUNNING) {
+         prv_putreg(clock, NRF52_CLOCK_LFCLKSRC_OFFSET, CLOCK_LFCLKSRC_SRC_XTAL);
+-        prv_start(clock, NRF52_CLOCK_TASKS_LFCLKSTART_OFFSET,
+-                  NRF52_CLOCK_EVENTS_LFCLKSTARTED_OFFSET);
++        (void)prv_start(clock, NRF52_CLOCK_TASKS_LFCLKSTART_OFFSET,
++                        NRF52_CLOCK_EVENTS_LFCLKSTARTED_OFFSET);
+       }
+       return 0;
+     default:
+diff --git a/drivers/display/CMakeLists.txt b/drivers/display/CMakeLists.txt
+index 3da72ff5581b3272aff89f46a62f5ec9666c727d..896be3c63057fc75b7cbf120217ff309106ab65b 100644
+--- a/drivers/display/CMakeLists.txt
++++ b/drivers/display/CMakeLists.txt
+@@ -15,4 +15,5 @@ pbl_library_sources_ifdef(CONFIG_DISPLAY_SF32LB57_LCDC_QSPI sf32lb/sf32lb57_lcdc
+ pbl_library_sources_ifdef(CONFIG_DISPLAY_STM32_LTDC stm32/ltdc.c)
+ pbl_library_sources_ifdef(CONFIG_DISPLAY_SHARP_MEMORY sharp_memory/sharp_memory.c)
+ pbl_library_sources_ifdef(CONFIG_DISPLAY_SNOWY pebble/snowy.c)
++pbl_library_sources_ifdef(CONFIG_DISPLAY_SITRONIX_ST7789 sitronix_st7789/sitronix_st7789.c)
+ pbl_library_sources_ifdef(CONFIG_DISPLAY_SHELL shell.c)
+diff --git a/drivers/display/Kconfig b/drivers/display/Kconfig
+index b5a0d08e1c6223c371e5be084e26f898b3d64853..2c1c86f80f688cd99189b90aab18889c94d4008b 100644
+--- a/drivers/display/Kconfig
++++ b/drivers/display/Kconfig
+@@ -34,6 +34,7 @@ rsource "Kconfig.mipi_dbi_mmio"
+ rsource "Kconfig.snowy"
+ rsource "Kconfig.qemu"
+ rsource "Kconfig.sdl"
++rsource "sitronix_st7789/Kconfig"
+ 
+ config DISPLAY_SHELL
+     bool "Shell commands"
+diff --git a/drivers/display/sitronix_st7789/Kconfig b/drivers/display/sitronix_st7789/Kconfig
+new file mode 100644
+index 0000000000000000000000000000000000000000..4776c39b7e838bb1e584a0911ba4c0a6d2fd7e52
+--- /dev/null
++++ b/drivers/display/sitronix_st7789/Kconfig
+@@ -0,0 +1,56 @@
++# SPDX-FileCopyrightText: 2026 Kospet Rock port contributors
++# SPDX-License-Identifier: Apache-2.0
++
++config DISPLAY_SITRONIX_ST7789
++    bool "Sitronix ST7789"
++    default DT_HAS_SITRONIX_ST7789V_ENABLED
++    select SPI
++    help
++      Support for an ST7789 SPI panel showing the platform framebuffer scaled
++      to the panel width (Kospet Rock).
++
++config DISPLAY_SITRONIX_ST7789_INSET
++    int "Black border left and right, in panel pixels"
++    depends on DISPLAY_SITRONIX_ST7789
++    default 0
++    help
++      Scales the framebuffer to the panel width minus twice this, centred, so content stays off
++      rounded panel corners. Kospet Rock Pebble Time mode: 12, i.e. 144x168 at exactly 3/2 to
++      216x252.
++
++config DISPLAY_SITRONIX_ST7789_HALFSTEP
++    bool "Smooth 3/2 scaling"
++    depends on DISPLAY_SITRONIX_ST7789 && PLATFORM_COLOR && !DISPLAY_SITRONIX_ST7789_SMOOTH
++    help
++      For a framebuffer scaled by exactly 3/2 (inset): the middle output pixel of every 2 source
++      pixels (and rows) is their average instead of a copy. Cheap enough for every frame.
++
++config DISPLAY_SITRONIX_ST7789_HALFSTEP_SHARP
++    bool "Keep thin lines sharp"
++    depends on DISPLAY_SITRONIX_ST7789_HALFSTEP
++    help
++      The middle pixel takes the colour of a 1-pixel feature next to it (strokes become exactly 2
++      px, no grey fringe); only between two larger areas is it averaged.
++
++config DISPLAY_SITRONIX_ST7789_HALFSTEP_SETTLE
++    bool "Sharp only at rest"
++    depends on DISPLAY_SITRONIX_ST7789_HALFSTEP_SHARP
++    help
++      Average while animating; once updates stop, the compositor sends the frame again and it is
++      scaled sharp. Off: always sharp (shimmers and lags in motion).
++
++config DISPLAY_SITRONIX_ST7789_CRISP
++    bool "Crisp 3/2 scaling"
++    depends on DISPLAY_SITRONIX_ST7789 && PLATFORM_COLOR && !DISPLAY_SITRONIX_ST7789_HALFSTEP
++    help
++      For a framebuffer scaled by exactly 3/2 (inset): nearest-neighbour, but the doubled pixel of
++      every pair copies a 1-pixel feature next to it, so thin strokes are always 2 px instead of 1
++      or 2. Never blends colours; row-wise, as cheap as plain nearest.
++
++config DISPLAY_SITRONIX_ST7789_SMOOTH
++    bool "Bilinear scaling"
++    depends on DISPLAY_SITRONIX_ST7789 && PLATFORM_COLOR
++    # off: the redraw made the Rock laggy (user choice 2026-11-18)
++    help
++      Scale the colour framebuffer bilinearly instead of by nearest pixel: even stroke widths
++      and smooth edges instead of every fifth row and column doubled, slightly softer.
+diff --git a/drivers/display/sitronix_st7789/sitronix_st7789.c b/drivers/display/sitronix_st7789/sitronix_st7789.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..1d371d2bcce2a60b5eb5e2bba87f1422f7e57fc6
+--- /dev/null
++++ b/drivers/display/sitronix_st7789/sitronix_st7789.c
+@@ -0,0 +1,777 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++/*
++ * The init sequence is the one the Kospet Rock's working Espruino port sends (RGB565, display
++ * inversion on; originally from Jeffmer's WatchApps ROCK driver, MIT licence, Copyright 2019
++ * Gordon Williams, Pur3 Ltd, https://github.com/jeffmer/WatchApps), hardware-verified on the watch.
++ */
++
++#include <errno.h>
++#include <string.h>
++
++#include <pbl/devicetree.h>
++#include <pbl/drivers/display/sitronix_st7789.h>
++#include <pbl/kernel/assert.h>
++#include <pbl/kernel/delay.h>
++#include <pbl/kernel/mmio.h>
++#include <pbl/kernel/mutex.h>
++#include <pbl/kernel/thread.h>
++#include <pbl/kernel/time.h>
++#include <pbl/util/math.h>
++#include <pbl/util/misc.h>
++
++#define CMD_SLPIN 0x10U
++#define CMD_SLPOUT 0x11U
++#define CMD_DISPOFF 0x28U
++#define CMD_DISPON 0x29U
++#define CMD_CASET 0x2AU
++#define CMD_RASET 0x2BU
++#define CMD_RAMWR 0x2CU
++
++#define WHITE 0xFFFU
++#define BLACK 0x0000U
++
++#define FB_W SITRONIX_ST7789_FB_WIDTH
++#define FB_H SITRONIX_ST7789_FB_HEIGHT
++#define PANEL_W SITRONIX_ST7789_PANEL_WIDTH
++#define PANEL_H SITRONIX_ST7789_PANEL_HEIGHT
++
++/* Width the framebuffer is scaled to; an inset keeps content off the panel's rounded corners. */
++#define X_PAD CONFIG_DISPLAY_SITRONIX_ST7789_INSET
++#define OUT_W (PANEL_W - 2U * X_PAD)
++static_assert((OUT_W % 2U) == 0U, "two pixels per 3 bytes");
++/* Scaled to the panel width, centred vertically: Flint 5/3 fills 240x280, Emery 6/5 gives 240x273. */
++#define SCALED_H ((FB_H * OUT_W) / FB_W)
++#define Y_PAD ((PANEL_H - SCALED_H) / 2U)
++static_assert(SCALED_H <= PANEL_H && FB_W <= 256, "framebuffer fits the panel");
++
++/* Panel lock, defined with prv_update (tentative here for the users above it). */
++static struct pbl_mutex s_panel_lock;
++
++/* cmd, delay in ms, data length, data... ; ends with a length of 0xFF */
++static const uint8_t s_init[] = {
++  0x11, 120, 0, 0x36, 0, 1, 0x00, 0x3a, 0, 1, 0x03, 0xb2, 0, 5, 0x0b, 0x0b, 0x33, 0x00, 0x33,
++  0xb7, 0, 1, 0x11, 0xbb, 0, 1, 0x35, 0xc0, 0, 1, 0x2c, 0xc2, 0, 1, 0x01, 0xc3, 0, 1, 0x08,
++  0xc4, 0, 1, 0x20, 0xc6, 0, 1, 0x0f, 0xd0, 0, 2, 0xa4, 0xa1,
++  0xe0, 0, 14, 0xf0, 0x04, 0x0a, 0x0a, 0x08, 0x25, 0x33, 0x27, 0x3d, 0x38, 0x14, 0x14, 0x25, 0x2a,
++  0xe1, 0, 14, 0xf0, 0x05, 0x08, 0x07, 0x06, 0x02, 0x26, 0x32, 0x3d, 0x3a, 0x16, 0x16, 0x26, 0x2c,
++  0x21, 0, 0, 0x13, 0, 0, 0x29, 100, 0, 0, 0, 0xFF,
++};
++
++static const struct pbl_display_sitronix_st7789 *prv_st(const struct pbl_display *disp) {
++  return PBL_CONTAINER_OF(disp, const struct pbl_display_sitronix_st7789, disp);
++}
++
++static int prv_write(const struct pbl_display_sitronix_st7789 *st, bool data, const void *buf,
++                     uint32_t len) {
++  struct pbl_spi_xfer xfer = {.tx_buf = buf, .len = len};
++  int ret = pbl_gpio_set(&st->dc, data);
++
++  if (ret != 0 || len == 0U) {
++    return ret;
++  }
++
++  return pbl_spi_transfer(&st->spi, &xfer, 1U);
++}
++
++static int prv_cmd(const struct pbl_display_sitronix_st7789 *st, uint8_t cmd, const uint8_t *data,
++                   uint32_t len) {
++  /* EasyDMA cannot read flash (the init table): parameters go out from a RAM copy. */
++  uint8_t ram[16];
++  int ret;
++
++  if (len > sizeof(ram)) {
++    return -EINVAL;
++  }
++  if (len > 0U) {
++    memcpy(ram, data, len);
++  }
++
++  ret = prv_write(st, false, &cmd, 1U);
++  if (ret != 0) {
++    return ret;
++  }
++
++  return prv_write(st, true, ram, len);
++}
++
++static int prv_window(const struct pbl_display_sitronix_st7789 *st, uint16_t x0, uint16_t y0,
++                      uint16_t x1, uint16_t y1) {
++  uint16_t r0 = y0 + st->y_offset, r1 = y1 + st->y_offset;
++  uint8_t c[4] = {x0 >> 8, x0 & 0xFFU, x1 >> 8, x1 & 0xFFU};
++  uint8_t r[4] = {r0 >> 8, r0 & 0xFFU, r1 >> 8, r1 & 0xFFU};
++  int ret = prv_cmd(st, CMD_CASET, c, sizeof(c));
++
++  if (ret != 0) {
++    return ret;
++  }
++
++  ret = prv_cmd(st, CMD_RASET, r, sizeof(r));
++  if (ret != 0) {
++    return ret;
++  }
++
++  return prv_cmd(st, CMD_RAMWR, nullptr, 0U);
++}
++
++/* Fill every controller row (320) black: rows outside the 280-row window otherwise show noise at
++ * the panel edges (Rock Espruino port, hardware-observed). */
++static int prv_blank(const struct pbl_display_sitronix_st7789 *st) {
++  struct pbl_display_sitronix_st7789_state *state = st->state;
++  uint32_t total = PANEL_W * 320U * 3U / 2U;
++  uint8_t c[4] = {0, 0, 0, PANEL_W - 1U}, r[4] = {0, 0, 0x01, 0x3F};
++  int ret;
++
++  memset(state->buf[0], 0, sizeof(state->buf[0]));
++  ret = prv_cmd(st, CMD_CASET, c, sizeof(c));
++  if (ret == 0) {
++    ret = prv_cmd(st, CMD_RASET, r, sizeof(r));
++  }
++  if (ret == 0) {
++    ret = prv_cmd(st, CMD_RAMWR, nullptr, 0U);
++  }
++  while (ret == 0 && total > 0U) {
++    uint32_t n = PBL_MIN(total, (uint32_t)sizeof(state->buf[0]));
++
++    ret = prv_write(st, true, state->buf[0], n);
++    total -= n;
++  }
++
++  return ret;
++}
++
++#ifdef CONFIG_PLATFORM_COLOR
++static void prv_lut_init(void);
++#endif
++static void prv_flush_start(const struct pbl_display *disp);
++#ifdef SITRONIX_ST7789_SETTLE
++static void prv_settle_timer(struct pbl_timer *timer);
++static void prv_settle_work(struct pbl_work *work);
++static void prv_settle_thread_start(void);
++#endif
++
++static int prv_init(const struct pbl_display *disp) {
++  const struct pbl_display_sitronix_st7789 *st = prv_st(disp);
++  int ret;
++
++  pbl_sem_init(&st->state->done, 0U, 1U);
++  prv_flush_start(disp);
++#ifdef CONFIG_PLATFORM_COLOR
++  prv_lut_init();
++#endif
++#ifdef SITRONIX_ST7789_SETTLE
++  st->state->disp = disp;
++  pbl_timer_init(&st->state->settle_timer, prv_settle_timer);
++  pbl_work_init(&st->state->settle_work, prv_settle_work);
++  prv_settle_thread_start();
++#endif
++
++  ret = pbl_spi_setup(&st->spi);
++  if (ret == 0) {
++    ret = pbl_gpio_configure(&st->dc, PBL_GPIO_OUTPUT_ACTIVE);
++  }
++  if (ret == 0) {
++    ret = pbl_gpio_configure(&st->reset, PBL_GPIO_OUTPUT_INACTIVE);
++  }
++  if (ret != 0) {
++    return ret;
++  }
++
++  /* Reset and init twice: the first init after power-up can leave the panel blank (Rock Espruino
++   * port, hardware 2026-11-15). */
++  for (int pass = 0; pass < 2; pass++) {
++    pbl_gpio_set(&st->reset, true);
++    pbl_sleep_ms(10);
++    pbl_gpio_set(&st->reset, false);
++    pbl_sleep_ms(120);
++
++    for (const uint8_t *c = s_init; c[2] != 0xFFU; c += 3U + c[2]) {
++      ret = prv_cmd(st, c[0], &c[3], c[2]);
++      if (ret != 0) {
++        return ret;
++      }
++      if (c[1] != 0U) {
++        pbl_sleep_ms(c[1]);
++      }
++    }
++  }
++
++  ret = prv_blank(st);
++  return ret;
++}
++
++/*
++ * Screen off = DISPOFF + SLPIN, as the Rock's Espruino build does: with only the backlight off the
++ * controller kept scanning at 60 Hz. RAM writes still work asleep, so the image stays current.
++ * ST7789: 5 ms after SLPOUT before the next command, 120 ms between SLPOUT and SLPIN.
++ */
++static uint64_t s_slpout_ticks;
++
++static int prv_enable(const struct pbl_display *disp) {
++  const struct pbl_display_sitronix_st7789 *st = prv_st(disp);
++
++  (void)pbl_mutex_lock(&s_panel_lock, PBL_FOREVER);
++  int ret = prv_cmd(st, CMD_SLPOUT, nullptr, 0U);
++  s_slpout_ticks = pbl_uptime_ticks();
++  pbl_sleep_ms(5);
++  if (ret == 0) {
++    ret = prv_cmd(st, CMD_DISPON, nullptr, 0U);
++  }
++  pbl_mutex_unlock(&s_panel_lock);
++  return ret;
++}
++
++static int prv_disable(const struct pbl_display *disp) {
++  const struct pbl_display_sitronix_st7789 *st = prv_st(disp);
++
++  (void)pbl_mutex_lock(&s_panel_lock, PBL_FOREVER);
++  int ret = prv_cmd(st, CMD_DISPOFF, nullptr, 0U);
++  const uint32_t since = (uint32_t)pbl_ticks_to_ms((pbl_tick_t)(pbl_uptime_ticks() - s_slpout_ticks));
++  if (since < 120U) {
++    pbl_sleep_ms(120U - since);
++  }
++  if (ret == 0) {
++    ret = prv_cmd(st, CMD_SLPIN, nullptr, 0U);
++  }
++  pbl_mutex_unlock(&s_panel_lock);
++  return ret;
++}
++
++static int prv_set_rotated(const struct pbl_display *disp, bool rotated) {
++  prv_st(disp)->state->rotated = rotated;
++
++  return 0;
++}
++
++#ifdef CONFIG_PLATFORM_COLOR
++/* XRGB2222 -> RGB444, built once */
++static uint16_t s_rgb444[256];
++
++static void prv_lut_init(void) {
++  for (uint32_t c = 0U; c < 256U; c++) {
++    s_rgb444[c] = (uint16_t)((((c >> 4) & 3U) * 0x500U) | (((c >> 2) & 3U) * 0x50U) |
++                             ((c & 3U) * 0x5U));
++  }
++}
++#endif
++
++/* Update timing for the Rock's Information screen: last and worst update, in ms. */
++static uint16_t s_stat_last_ms, s_stat_max_ms;
++
++void sitronix_st7789_stats(uint16_t *last_ms, uint16_t *max_ms) {
++  *last_ms = s_stat_last_ms;
++  *max_ms = s_stat_max_ms;
++  s_stat_max_ms = 0U;
++}
++
++/* RGB444 of the framebuffer pixel at x, y. */
++static inline uint16_t prv_px(const struct pbl_display_buffer *buf, bool rotated, uint16_t x,
++                              uint16_t y) {
++  if (rotated) {
++    x = FB_W - 1U - x;
++    y = FB_H - 1U - y;
++  }
++#ifdef CONFIG_PLATFORM_COLOR
++  /* XRGB2222: two bits per channel, widened to four */
++  uint8_t c = buf->data[y * buf->pitch + x];
++
++  return (uint16_t)((((c >> 4) & 3U) * 0x500U) | (((c >> 2) & 3U) * 0x50U) | ((c & 3U) * 0x5U));
++#else
++  return ((buf->data[y * buf->pitch + (x >> 3)] >> (x & 7U)) & 1U) != 0U ? WHITE : BLACK;
++#endif
++}
++
++#ifdef CONFIG_DISPLAY_SITRONIX_ST7789_SMOOTH
++/* Horizontally filtered framebuffer row @p fy into a cache slot; returns the slot. */
++static const uint8_t *prv_hrow(struct pbl_display_sitronix_st7789_state *state,
++                               const struct pbl_display_buffer *buf, uint16_t fy) {
++  uint8_t slot = (state->hrow_y[0] == fy) ? 0U : (state->hrow_y[1] == fy) ? 1U : 2U;
++
++  if (slot == 2U) {
++    /* replace the row that is not the other one just used */
++    slot = (state->hrow_y[0] == (uint16_t)(fy - 1U)) ? 1U : 0U;
++    const uint16_t y = state->rotated ? (uint16_t)(FB_H - 1U - fy) : fy;
++    const uint8_t *row = &buf->data[y * buf->pitch];
++    uint8_t *out = state->hrow[slot];
++
++    for (uint16_t px = 0U; px < OUT_W; px++) {
++      uint16_t x0 = state->xmap[px];
++      uint16_t x1 = PBL_MIN(x0 + 1U, FB_W - 1U);
++      const uint16_t w1 = state->xw[px], w0 = 256U - w1;
++
++      if (state->rotated) {
++        x0 = FB_W - 1U - x0;
++        x1 = FB_W - 1U - x1;
++      }
++      const uint8_t a = row[x0], c = row[x1];
++      *out++ = (uint8_t)(((((a >> 4) & 3U) * w0) + (((c >> 4) & 3U) * w1)) >> 2);
++      *out++ = (uint8_t)(((((a >> 2) & 3U) * w0) + (((c >> 2) & 3U) * w1)) >> 2);
++      *out++ = (uint8_t)((((a & 3U) * w0) + ((c & 3U) * w1)) >> 2);
++    }
++    state->hrow_y[slot] = fy;
++  }
++  return state->hrow[slot];
++}
++#endif
++
++#ifdef SITRONIX_ST7789_SETTLE
++/* Time without updates after which the last frame is redrawn smoothly. */
++#define SETTLE_MS 200U
++
++static int prv_update_rows(const struct pbl_display *disp, const struct pbl_display_buffer *buf,
++                           uint16_t y0, uint16_t y1);
++
++/* Redraws the last frame bilinearly. It bypasses the display class (no busy flag, no completion
++ * callback) and only takes the panel lock, so a compositor update arriving meanwhile waits and then
++ * draws its rows on top -- never refused. */
++static void prv_settle_work(struct pbl_work *work) {
++  struct pbl_display_sitronix_st7789_state *state =
++      PBL_CONTAINER_OF(work, struct pbl_display_sitronix_st7789_state, settle_work);
++
++  (void)pbl_mutex_lock(&s_panel_lock, PBL_FOREVER);
++  (void)prv_update_rows(state->disp, &state->settle_buf, 0U, FB_H - 1U);
++  pbl_mutex_unlock(&s_panel_lock);
++}
++
++/* The redraw has its own idle-priority thread: on the shared system queue its ~50 ms render held
++ * up touch processing (Rock: touch went dead before a watchdog reset, 2026-11-18). At idle
++ * priority everything else preempts it. */
++PBL_WORKQ_DEFINE(s_settle_q);
++static struct pbl_thread s_settle_thread;
++PBL_THREAD_STACK_DEFINE(s_settle_stack, 1536);
++
++static void prv_settle_thread_start(void) {
++  const struct pbl_thread_attr attr = {
++    .name = "LcdSettle",
++    .entry = pbl_workq_thread,
++    .arg = &s_settle_q,
++    .prio = PBL_PRIO_IDLE,
++    .privileged = true,
++    .stack = s_settle_stack,
++    .stack_size = sizeof(s_settle_stack),
++  };
++
++  s_settle_q.thread = &s_settle_thread;
++  PBL_ASSERTN(pbl_thread_create(&s_settle_thread, &attr) == 0);
++}
++
++static void prv_settle_timer(struct pbl_timer *timer) {
++  struct pbl_display_sitronix_st7789_state *state =
++      PBL_CONTAINER_OF(timer, struct pbl_display_sitronix_st7789_state, settle_timer);
++
++  pbl_work_submit(&s_settle_q, &state->settle_work);
++}
++#endif
++
++static void prv_xfer_done(int status, void *arg) {
++  struct pbl_display_sitronix_st7789_state *state = arg;
++
++  state->xfer_ret = status;
++  pbl_sem_give(&state->done);
++}
++
++static int prv_update_rows(const struct pbl_display *disp, const struct pbl_display_buffer *buf,
++                           uint16_t y0, uint16_t y1);
++
++#ifdef CONFIG_DISPLAY_SITRONIX_ST7789_HALFSTEP
++/*
++ * Exactly 3/2 (Pebble Time mode, 144x168 -> 216x252): every 2 source pixels give 3 output pixels,
++ * the middle one their average, and likewise rows. Only shifts and adds, so it runs every frame
++ * (the general bilinear path needed ~50 ms per frame). Averages use the panel's 16 levels per
++ * channel, between the framebuffer's 4.
++ */
++static_assert(OUT_W * 2U == FB_W * 3U, "half-step smoothing needs exactly 3/2");
++
++static inline uint16_t prv_avg444(uint16_t a, uint16_t b) {
++  return (uint16_t)((((a & 0xEEEU) + (b & 0xEEEU)) >> 1) + ((a | b) & 0x111U));
++}
++
++static inline uint16_t prv_src444(const struct pbl_display_buffer *buf, bool rot, uint16_t x,
++                                  uint16_t y) {
++  if (rot) {
++    x = FB_W - 1U - x;
++    y = FB_H - 1U - y;
++  }
++  return s_rgb444[buf->data[y * buf->pitch + x]];
++}
++
++/*
++ * Middle pixel between @p a and @p b, with their outer neighbours @p prev and @p next.
++ * SHARP: a 1-pixel feature at the boundary keeps its colour (every 1-px stroke becomes exactly 2 px,
++ * no grey fringe); only where two runs meet is the middle averaged. Otherwise always the average.
++ */
++static inline uint16_t prv_mid(bool sharp, uint16_t prev, uint16_t a, uint16_t b, uint16_t next) {
++  if (sharp) {
++    if (a == b) {
++      return a;
++    }
++    if (a == prev && b != next) {
++      return b; /* b is a thin feature: widen it */
++    }
++    if (b == next && a != prev) {
++      return a;
++    }
++  }
++  return prv_avg444(a, b);
++}
++
++/* Output row @p py (0..SCALED_H-1) as packed RGB444 into @p out; returns bytes written. */
++/* Pixel @p x of the vertically scaled row: the source row (k 0/2) or the middle of the pair. */
++static inline uint16_t prv_vpix(const struct pbl_display_buffer *buf, bool rot, bool sharp,
++                                uint16_t x, uint16_t ya, uint16_t k) {
++  const uint16_t yb = PBL_MIN(ya + 1U, FB_H - 1U);
++
++  if (k == 0U) {
++    return prv_src444(buf, rot, x, ya);
++  }
++  if (k == 2U) {
++    return prv_src444(buf, rot, x, yb);
++  }
++  return prv_mid(sharp, prv_src444(buf, rot, x, ya > 0U ? ya - 1U : ya), prv_src444(buf, rot, x, ya),
++                 prv_src444(buf, rot, x, yb), prv_src444(buf, rot, x, PBL_MIN(yb + 1U, FB_H - 1U)));
++}
++
++static uint32_t prv_halfstep_row(const struct pbl_display_buffer *buf, bool rot, bool sharp,
++                                 uint16_t py, uint8_t *out) {
++  const uint16_t ya = (py / 3U) * 2U, k = py % 3U;
++  uint32_t n = 0U;
++  uint16_t pend = 0U;
++  bool have = false;
++  uint16_t prev = prv_vpix(buf, rot, sharp, 0U, ya, k);
++
++  for (uint16_t x = 0U; x < FB_W; x += 2U) {
++    const uint16_t a = prv_vpix(buf, rot, sharp, x, ya, k);
++    const uint16_t b = prv_vpix(buf, rot, sharp, PBL_MIN(x + 1U, FB_W - 1U), ya, k);
++    const uint16_t next = prv_vpix(buf, rot, sharp, PBL_MIN(x + 2U, FB_W - 1U), ya, k);
++    const uint16_t px3[3] = {a, prv_mid(sharp, prev, a, b, next), b};
++
++    for (uint8_t i = 0U; i < 3U; i++) {
++      if (!have) {
++        pend = px3[i];
++        have = true;
++      } else {
++        out[n++] = (uint8_t)(pend >> 4);
++        out[n++] = (uint8_t)((pend << 4) | (px3[i] >> 8));
++        out[n++] = (uint8_t)px3[i];
++        have = false;
++      }
++    }
++    prev = b;
++  }
++  return n;
++}
++#endif
++
++#ifdef CONFIG_DISPLAY_SITRONIX_ST7789_CRISP
++/*
++ * Exactly 3/2 (Pebble Time mode, 144x168 -> 216x252), every 2 source pixels/rows give 3: plain
++ * nearest doubles the first of each pair, so a 1-pixel stroke comes out 1 or 2 px wide depending
++ * on where it falls (uneven small fonts). Here the doubled pixel copies the pair's thin member:
++ * every 1-pixel stroke becomes exactly 2 px. Only source colours, so as crisp as nearest.
++ */
++static_assert(OUT_W * 2U == FB_W * 3U, "crisp scaling needs exactly 3/2");
++
++/* The pixel between @p a and @p b (@p prev before a, @p next after b): b if b is a 1-px feature
++ * next to a run, else a (nearest). */
++static inline uint8_t prv_crisp_mid(uint8_t prev, uint8_t a, uint8_t b, uint8_t next) {
++  return (a != b && a == prev && b != next) ? b : a;
++}
++
++static inline const uint8_t *prv_crisp_src_row(const struct pbl_display_buffer *buf, bool rot,
++                                               uint16_t y) {
++  return &buf->data[(rot ? (FB_H - 1U - y) : y) * buf->pitch];
++}
++
++/* Output row @p py (0..SCALED_H-1) as packed RGB444 into @p out; returns bytes written. */
++static uint32_t prv_crisp_row(const struct pbl_display_buffer *buf, bool rot, uint16_t py,
++                              uint8_t *out) {
++  static uint8_t line[FB_W];
++  const uint16_t ya = (py / 3U) * 2U, k = py % 3U;
++  const uint16_t yb = PBL_MIN(ya + 1U, FB_H - 1U);
++  const uint8_t *ra = prv_crisp_src_row(buf, rot, k == 2U ? yb : ya);
++
++  if (k == 1U) {
++    const uint8_t *rp = prv_crisp_src_row(buf, rot, ya > 0U ? ya - 1U : ya);
++    const uint8_t *rb = prv_crisp_src_row(buf, rot, yb);
++    const uint8_t *rn = prv_crisp_src_row(buf, rot, PBL_MIN(yb + 1U, FB_H - 1U));
++
++    for (uint16_t x = 0U; x < FB_W; x++) {
++      line[x] = prv_crisp_mid(rp[x], ra[x], rb[x], rn[x]);
++    }
++  } else {
++    memcpy(line, ra, FB_W);
++  }
++  if (rot) { /* rows were picked flipped; flip the columns too */
++    for (uint16_t x = 0U; x < FB_W / 2U; x++) {
++      const uint8_t t = line[x];
++      line[x] = line[FB_W - 1U - x];
++      line[FB_W - 1U - x] = t;
++    }
++  }
++
++  uint32_t n = 0U;
++  uint8_t prev = line[0];
++
++  for (uint16_t x = 0U; x < FB_W; x += 2U) {
++    const uint8_t a = line[x], b = line[x + 1U];
++    const uint8_t next = line[PBL_MIN(x + 2U, FB_W - 1U)];
++    const uint16_t p0 = s_rgb444[a], p1 = s_rgb444[prv_crisp_mid(prev, a, b, next)],
++                   p2 = s_rgb444[b];
++
++    /* 3 pixels: p0 p1 | p2 pairs with the next group's first; FB_W/2 groups is even (72), so
++     * groups go in twos: 6 pixels = 9 bytes. */
++    if ((x & 2U) == 0U) {
++      out[n++] = (uint8_t)(p0 >> 4);
++      out[n++] = (uint8_t)((p0 << 4) | (p1 >> 8));
++      out[n++] = (uint8_t)p1;
++      out[n++] = (uint8_t)(p2 >> 4);
++      out[n] = (uint8_t)(p2 << 4); /* completed by the next group */
++    } else {
++      out[n++] |= (uint8_t)(p0 >> 8);
++      out[n++] = (uint8_t)p0;
++      out[n++] = (uint8_t)(p1 >> 4);
++      out[n++] = (uint8_t)((p1 << 4) | (p2 >> 8));
++      out[n++] = (uint8_t)p2;
++    }
++    prev = b;
++  }
++  return n;
++}
++#endif
++
++/* Serialises the panel between compositor updates, screen on/off (sleep) and the settle redraw. The compositor waits
++ * (priority inheritance lifts the redraw) instead of being refused: a refused update left it
++ * stuck "animating" -- no screen updates, touch masked from apps (Rock, 2026-11-18). */
++static PBL_MUTEX_DEFINE(s_panel_lock);
++
++/*
++ * Asynchronous updates: update() queues the frame and returns; the LcdFlush thread sends it while
++ * the app already draws its next frame (the synchronous ~24 ms transfer plus drawing made the
++ * launcher miss 30 fps). Completion is reported from a timer callback, i.e. interrupt context, so
++ * the compositor finishes on its own task as with a DMA display. The class layer's busy flag keeps
++ * one update in flight; the compositor does not touch its framebuffer until completion.
++ */
++static struct {
++  const struct pbl_display *disp;
++  struct pbl_display_buffer buf;
++  uint16_t y0, y1;
++  int ret;
++  bool sharp;
++  struct pbl_sem go;
++  struct pbl_timer done;
++  struct pbl_thread thread;
++} s_flush;
++PBL_THREAD_STACK_DEFINE(s_flush_stack, 1024);
++
++static void prv_flush_done_timer(struct pbl_timer *timer) {
++  pbl_display_complete(s_flush.disp, s_flush.ret);
++}
++
++static void prv_flush_thread(void *arg) {
++  for (;;) {
++    (void)pbl_sem_take(&s_flush.go, PBL_FOREVER);
++    const uint64_t t0 = pbl_uptime_ticks();
++
++    (void)pbl_mutex_lock(&s_panel_lock, PBL_FOREVER);
++    s_flush.ret = prv_update_rows(s_flush.disp, &s_flush.buf, s_flush.y0, s_flush.y1);
++    pbl_mutex_unlock(&s_panel_lock);
++
++    const uint16_t ms = (uint16_t)pbl_ticks_to_ms((pbl_tick_t)(pbl_uptime_ticks() - t0));
++    s_stat_last_ms = ms;
++    s_stat_max_ms = PBL_MAX(s_stat_max_ms, ms);
++    pbl_timer_start(&s_flush.done, PBL_TICKS(1));
++  }
++}
++
++static void prv_flush_start(const struct pbl_display *disp) {
++  const struct pbl_thread_attr attr = {
++    .name = "LcdFlush",
++    .entry = prv_flush_thread,
++    .arg = nullptr,
++    .prio = CONFIG_KERNEL_MAIN_THREAD_PRIO,
++    .privileged = true,
++    .stack = s_flush_stack,
++    .stack_size = sizeof(s_flush_stack),
++  };
++
++  s_flush.disp = disp;
++  pbl_sem_init(&s_flush.go, 0U, 1U);
++  pbl_timer_init(&s_flush.done, prv_flush_done_timer);
++  PBL_ASSERTN(pbl_thread_create(&s_flush.thread, &attr) == 0);
++}
++
++/* Set by the compositor just before its redraw at rest; consumed by the next update. */
++static volatile bool s_sharp_next;
++
++void sitronix_st7789_sharp_next(void) {
++  s_sharp_next = true;
++}
++
++static int prv_update(const struct pbl_display *disp, const struct pbl_display_buffer *buf,
++                      uint16_t y0, uint16_t y1) {
++  s_flush.buf = *buf; /* the caller's descriptor may be on its stack */
++  s_flush.y0 = y0;
++  s_flush.y1 = y1;
++  s_flush.sharp = s_sharp_next;
++  s_sharp_next = false;
++  pbl_sem_give(&s_flush.go);
++  return 0;
++}
++
++static int prv_update_rows(const struct pbl_display *disp, const struct pbl_display_buffer *buf,
++                           uint16_t y0, uint16_t y1) {
++  const struct pbl_display_sitronix_st7789 *st = prv_st(disp);
++  struct pbl_display_sitronix_st7789_state *state = st->state;
++  /* Scaled rows covered by framebuffer rows y0..y1: scaled row Y shows framebuffer row
++   * Y*FB_W/OUT_W. */
++#ifdef CONFIG_DISPLAY_SITRONIX_ST7789_HALFSTEP
++  /* an output row can blend two framebuffer rows: update whole row pairs */
++  y0 &= (uint16_t)~1U;
++  y1 = PBL_MIN((uint16_t)(y1 | 1U), (uint16_t)(FB_H - 1U));
++#elif defined(CONFIG_DISPLAY_SITRONIX_ST7789_CRISP)
++  /* a middle output row looks at the rows around its pair */
++  y0 = (uint16_t)((y0 & ~1U) - (y0 >= 2U ? 2U : 0U));
++  y1 = PBL_MIN((uint16_t)((y1 | 1U) + 2U), (uint16_t)(FB_H - 1U));
++#endif
++  uint16_t p0 = (y0 * OUT_W + FB_W - 1U) / FB_W;
++#ifdef SITRONIX_ST7789_SETTLE
++  /* Only the settle redraw (its own buffer) uses the slow/sharp scaling; every other update is
++   * fast and re-arms the redraw. */
++  const bool smooth = (buf == &state->settle_buf);
++
++  if (smooth) {
++#ifdef CONFIG_DISPLAY_SITRONIX_ST7789_SMOOTH
++    /* bilinear: the scaled row above also blends framebuffer row y0 */
++    if (p0 > 0U) {
++      p0--;
++    }
++#endif
++  } else {
++    state->settle_buf = *buf;
++    pbl_timer_start(&state->settle_timer, PBL_MSEC(SETTLE_MS));
++  }
++#endif
++  uint16_t p1 = PBL_MIN(((y1 + 1U) * OUT_W + FB_W - 1U) / FB_W, SCALED_H) - 1U;
++  int ret;
++  uint32_t n = 0U;
++
++  if (p0 > p1) { /* only the fraction of the last row that the scaling drops */
++    return 0;
++  }
++  ret = prv_window(st, X_PAD, p0 + Y_PAD, X_PAD + OUT_W - 1U, p1 + Y_PAD);
++
++  if (state->xmap[OUT_W - 1U] == 0U) {
++    for (uint16_t px = 0U; px < OUT_W; px++) {
++      state->xmap[px] = (uint8_t)(px * FB_W / OUT_W);
++#ifdef CONFIG_DISPLAY_SITRONIX_ST7789_SMOOTH
++      state->xw[px] = (uint8_t)(((uint32_t)px * FB_W * 256U / OUT_W) & 0xFFU);
++#endif
++    }
++  }
++#ifdef CONFIG_DISPLAY_SITRONIX_ST7789_SMOOTH
++  /* the framebuffer changed: drop the cached rows */
++  state->hrow_y[0] = state->hrow_y[1] = 0xFFFFU;
++#endif
++
++  /* Rows convert into one batch while the other is on the wire. */
++  bool busy = false;
++  uint8_t cur = 0U;
++
++  for (uint16_t py = p0; ret == 0 && py <= p1; py++) {
++    uint16_t sy = py * FB_W / OUT_W;
++    uint8_t *out = state->buf[cur];
++
++#ifdef CONFIG_DISPLAY_SITRONIX_ST7789_SMOOTH
++    if (smooth) {
++    const uint32_t pos = (uint32_t)py * FB_W * 256U / OUT_W;
++    const uint16_t fy0 = (uint16_t)(pos >> 8);
++    const uint16_t fy1 = PBL_MIN(fy0 + 1U, FB_H - 1U);
++    const uint16_t w1 = pos & 0xFFU, w0 = 256U - w1;
++    const uint8_t *r0 = prv_hrow(state, buf, fy0);
++    const uint8_t *r1 = prv_hrow(state, buf, fy1);
++    (void)sy;
++
++    for (uint16_t i = 0U; i < OUT_W * 3U; i += 6U) {
++      /* channel 0..192 -> 0..15: *5/64 */
++      uint8_t c[6];
++      for (uint8_t k = 0U; k < 6U; k++) {
++        c[k] = (uint8_t)((((r0[i + k] * w0) + (r1[i + k] * w1)) >> 8) * 5U >> 6);
++      }
++      out[n++] = (uint8_t)((c[0] << 4) | c[1]);
++      out[n++] = (uint8_t)((c[2] << 4) | c[3]);
++      out[n++] = (uint8_t)((c[4] << 4) | c[5]);
++    }
++    } else
++#endif
++#ifdef CONFIG_DISPLAY_SITRONIX_ST7789_HALFSTEP
++#if defined(CONFIG_DISPLAY_SITRONIX_ST7789_HALFSTEP_SETTLE)
++    n += prv_halfstep_row(buf, state->rotated, s_flush.sharp, py, &out[n]); /* sharp at rest */
++#elif defined(CONFIG_DISPLAY_SITRONIX_ST7789_HALFSTEP_SHARP)
++    n += prv_halfstep_row(buf, state->rotated, true, py, &out[n]);
++#else
++    n += prv_halfstep_row(buf, state->rotated, false, py, &out[n]);
++#endif
++    (void)sy;
++#elif defined(CONFIG_DISPLAY_SITRONIX_ST7789_CRISP)
++    n += prv_crisp_row(buf, state->rotated, py, &out[n]);
++    (void)sy;
++#elif defined(CONFIG_PLATFORM_COLOR)
++    {
++      /* one row pointer and a lookup per pixel; rotation handled per row */
++      const bool rot = state->rotated;
++      const uint8_t *row = &buf->data[(rot ? (FB_H - 1U - sy) : sy) * buf->pitch];
++      const uint8_t *xm = state->xmap;
++
++      for (uint16_t px = 0U; px < OUT_W; px += 2U) {
++        const uint16_t a = s_rgb444[row[rot ? (FB_W - 1U - xm[px]) : xm[px]]];
++        const uint16_t b = s_rgb444[row[rot ? (FB_W - 1U - xm[px + 1U]) : xm[px + 1U]]];
++
++        out[n++] = (uint8_t)(a >> 4);
++        out[n++] = (uint8_t)((a << 4) | (b >> 8));
++        out[n++] = (uint8_t)b;
++      }
++    }
++#else
++    for (uint16_t px = 0U; px < OUT_W; px += 2U) {
++      uint16_t a = prv_px(buf, state->rotated, state->xmap[px], sy);
++      uint16_t b = prv_px(buf, state->rotated, state->xmap[px + 1U], sy);
++
++      out[n++] = a >> 4;
++      out[n++] = (uint8_t)((a << 4) | (b >> 8));
++      out[n++] = b & 0xFFU;
++    }
++#endif
++    if (n + OUT_W * 3U / 2U > sizeof(state->buf[0]) || py == p1) {
++      if (busy) {
++        (void)pbl_sem_take(&state->done, PBL_FOREVER);
++        ret = state->xfer_ret;
++      }
++      if (ret == 0) {
++        state->xfer = (struct pbl_spi_xfer){.tx_buf = out, .len = n};
++        ret = pbl_spi_transfer_async(&st->spi, &state->xfer, 1U, prv_xfer_done, state);
++        busy = ret == 0;
++      }
++      cur ^= 1U;
++      n = 0U;
++    }
++  }
++  if (busy) {
++    (void)pbl_sem_take(&state->done, PBL_FOREVER);
++    if (ret == 0) {
++      ret = state->xfer_ret;
++    }
++  }
++
++  return ret;
++}
++
++const struct pbl_display_ops pbl_display_sitronix_st7789_ops = {
++  .init = prv_init,
++  .enable = prv_enable,
++  .disable = prv_disable,
++  .set_rotated = prv_set_rotated,
++  .update = prv_update,
++};
++
++#include PBL_DT_INSTANCES(sitronix_st7789v)
+diff --git a/drivers/display/sitronix_st7789/sitronix_st7789.dtmap.yaml b/drivers/display/sitronix_st7789/sitronix_st7789.dtmap.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f049cc2c411e82e18b386fa33b3d165508d371b
+--- /dev/null
++++ b/drivers/display/sitronix_st7789/sitronix_st7789.dtmap.yaml
+@@ -0,0 +1,21 @@
++# SPDX-FileCopyrightText: 2026 Kospet Rock port contributors
++# SPDX-License-Identifier: Apache-2.0
++
++compatible: sitronix,st7789v
++config: DISPLAY_SITRONIX_ST7789
++class: display
++define: PBL_DISPLAY_SITRONIX_ST7789_DEFINE
++args:
++  - name: true
++  - parent: spi
++  - reg: 0
++  - prop: spi-max-frequency
++  - flags:
++      spi-cpha: PBL_SPI_CPHA
++      spi-cpol: PBL_SPI_CPOL
++  - gpio: dc
++  - gpio: reset
++  - prop: y-offset
++    default: 0
++  - prop: rotation
++    default: 0
+diff --git a/drivers/flash/CMakeLists.txt b/drivers/flash/CMakeLists.txt
+index 2dbee9fca55790d3dfc2b15b9525633febf8414d..36ea3f7422b66acbc626d6cc43c713c0c97d48a4 100644
+--- a/drivers/flash/CMakeLists.txt
++++ b/drivers/flash/CMakeLists.txt
+@@ -16,6 +16,7 @@ pbl_library_sources_ifdef(CONFIG_FLASH_SPI_NOR_MT25QL512A mt25ql512a.c)
+ pbl_library_sources_ifdef(CONFIG_FLASH_SPI_NOR_MX25LM51245G mx25lm51245g.c)
+ pbl_library_sources_ifdef(CONFIG_FLASH_SPI_NOR_MX25R6435F mx25r6435f.c)
+ pbl_library_sources_ifdef(CONFIG_FLASH_SPI_NOR_PY25Q128HA py25q128ha.c)
++pbl_library_sources_ifdef(CONFIG_FLASH_SPI_NOR_GENERIC generic_nor.c)
+ pbl_library_sources_ifdef(CONFIG_FLASH_SPI_NOR_W25Q32JV w25q32jv.c)
+ pbl_library_sources_ifdef(CONFIG_FLASH_QEMU qemu.c)
+ pbl_library_sources_ifdef(CONFIG_FLASH_NRF_RRAMC nrf_rramc.c)
+diff --git a/drivers/flash/Kconfig.spi_nor b/drivers/flash/Kconfig.spi_nor
+index ff098d56541dfe80fc35b6ecec60bc2da98a48c6..e736f208c2a606b1fbfad9aaa8515da621df45ef 100644
+--- a/drivers/flash/Kconfig.spi_nor
++++ b/drivers/flash/Kconfig.spi_nor
+@@ -40,4 +40,11 @@ config FLASH_SPI_NOR_PY25Q128HA
+ config FLASH_SPI_NOR_W25Q32JV
+     bool "Winbond W25Q32JV"
+ 
++config FLASH_SPI_NOR_GENERIC
++    bool "Generic SPI NOR part"
++    help
++      Any part whose JEDEC ID no other enabled part has (the Kospet Rock's
++      unidentified one), driven conservatively: SFDP geometry, single-line,
++      no status register writes.
++
+ endif
+diff --git a/drivers/flash/generic_nor.c b/drivers/flash/generic_nor.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..2fb0a0786adc18dd937c29bb717ce7a9b32689cc
+--- /dev/null
++++ b/drivers/flash/generic_nor.c
+@@ -0,0 +1,31 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#include <pbl/drivers/flash/nor.h>
++
++/*
++ * Fallback for parts not in the table (the Kospet Rock's 8 MiB SPI NOR is unidentified). Geometry
++ * is replaced by the part's SFDP tables when it has them. Deliberately conservative: no quad mode,
++ * no block-protection clearing (sr1_bp_mask 0: status registers are never written) and no OTP, so
++ * an unknown part is only ever read, programmed and erased with the standard single-line opcodes.
++ */
++PBL_FLASH_NOR_PART_DEFINE(pbl_flash_nor_generic) = {
++  .name = "generic SPI NOR",
++  .id = 0U, /* no ID: taken when no other part matches */
++  .geometry =
++      {
++        .size = 8U * 1024U * 1024U,
++        .page_size = 256U,
++        .sector_size = 64U * 1024U,
++        .subsector_size = 4U * 1024U,
++        .sector_erase_ms = 2000U,
++        .subsector_erase_ms = 400U,
++      },
++  .qe = PBL_FLASH_NOR_QE_NONE,
++  .sr1_bp_mask = 0U,
++  .reset_ms = 30U,
++  .suspend_us = 50U,
++  .resume_us = 200U,
++  .dpd_enter_us = 10U,
++  .dpd_exit_us = 50U,
++};
+diff --git a/drivers/flash/spi_nor.c b/drivers/flash/spi_nor.c
+index d3d38a9c74d9f8fddff6b145c0c4b6ccc7fe041b..0027972fa44d35524daaf55c6c09fa04cd610b44 100644
+--- a/drivers/flash/spi_nor.c
++++ b/drivers/flash/spi_nor.c
+@@ -868,13 +868,19 @@ static uint32_t prv_max_reset_ms(void) {
+ }
+ 
+ static const struct pbl_flash_nor_part *prv_find_part(uint32_t jedec_id) {
++  const struct pbl_flash_nor_part *any = nullptr;
++
+   PBL_ITERABLE_SECTION_FOREACH(const struct pbl_flash_nor_part, flash_nor_part, part) {
+     if (part->id == jedec_id) {
+       return part;
+     }
++    // A part without an ID (CONFIG_FLASH_SPI_NOR_GENERIC) takes what no other part matches
++    if (part->id == 0U) {
++      any = part;
++    }
+   }
+ 
+-  return nullptr;
++  return any;
+ }
+ 
+ static int prv_init(const struct pbl_flash *flash) {
+@@ -904,6 +910,14 @@ static int prv_init(const struct pbl_flash *flash) {
+ 
+   // Abort any program or erase left over from before the reset, unless the CPU runs from the part
+   if (!pbl_spi_mem_is_xip(nor->bus)) {
++    // A previous firmware may have left the part in deep power-down (Espruino does), where it
++    // ignores everything but 0xAB, including the reset below and RDID.
++    ret = prv_cmd(nor, PBL_FLASH_NOR_CMD_RDPD);
++    if (ret != 0) {
++      return ret;
++    }
++    pbl_busy_wait_us(50U);
++
+     ret = prv_cmd(nor, PBL_FLASH_NOR_CMD_RSTEN);
+     if (ret != 0) {
+       return ret;
+diff --git a/drivers/haptics/CMakeLists.txt b/drivers/haptics/CMakeLists.txt
+index 89effb5548031c63723e1acf09609a2702d256af..d82f0ab841c84700c9e4308b2930cbf2a07d5244 100644
+--- a/drivers/haptics/CMakeLists.txt
++++ b/drivers/haptics/CMakeLists.txt
+@@ -6,6 +6,7 @@ pbl_library_sources(haptics.c)
+ pbl_library_sources_ifdef(CONFIG_HAPTICS_AW86225 aw86225.c)
+ pbl_library_sources_ifdef(CONFIG_HAPTICS_AW8623X aw8623x.c)
+ pbl_library_sources_ifdef(CONFIG_HAPTICS_DRV2604 drv2604.c)
++pbl_library_sources_ifdef(CONFIG_HAPTICS_GPIO gpio.c)
+ pbl_library_sources_ifdef(CONFIG_HAPTICS_PWM pwm.c)
+ pbl_library_sources_ifdef(CONFIG_HAPTICS_SIM sim.c)
+ pbl_library_sources_ifdef(CONFIG_HAPTICS_SHELL shell.c)
+diff --git a/drivers/haptics/Kconfig b/drivers/haptics/Kconfig
+index 34f26f09b2555383f9303ef99ecde9b073b3bf08..efcdbadbab5bd0a5344e3957019a6bae7e47b673 100644
+--- a/drivers/haptics/Kconfig
++++ b/drivers/haptics/Kconfig
+@@ -67,6 +67,7 @@ endmenu
+ rsource "Kconfig.aw86225"
+ rsource "Kconfig.aw8623x"
+ rsource "Kconfig.drv2604"
++rsource "Kconfig.gpio"
+ rsource "Kconfig.pwm"
+ rsource "Kconfig.sim"
+ 
+diff --git a/drivers/haptics/Kconfig.gpio b/drivers/haptics/Kconfig.gpio
+new file mode 100644
+index 0000000000000000000000000000000000000000..08a12285ac876640fc00355536918f0d8e33d6cc
+--- /dev/null
++++ b/drivers/haptics/Kconfig.gpio
+@@ -0,0 +1,10 @@
++# SPDX-FileCopyrightText: 2026 Kospet Rock port contributors
++# SPDX-License-Identifier: Apache-2.0
++
++config HAPTICS_GPIO
++    bool "GPIO vibration motor"
++    default y
++    depends on DT_HAS_GPIO_VIBRATOR_ENABLED
++    select GPIO
++    help
++      Support for a vibration motor switched on and off by a GPIO.
+diff --git a/drivers/haptics/gpio.c b/drivers/haptics/gpio.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec929253cc906364cf3b27fa9b8799b7884898d3
+--- /dev/null
++++ b/drivers/haptics/gpio.c
+@@ -0,0 +1,41 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#include <pbl/devicetree.h>
++#include <pbl/drivers/haptics/driver.h>
++#include <pbl/drivers/haptics/gpio.h>
++#include <pbl/util/misc.h>
++
++static const struct pbl_haptics_gpio *prv_get(const struct pbl_haptics *haptics) {
++  return PBL_CONTAINER_OF(haptics, const struct pbl_haptics_gpio, haptics);
++}
++
++static int prv_init(const struct pbl_haptics *haptics) {
++  const struct pbl_haptics_gpio *dev = prv_get(haptics);
++  int ret;
++
++  /* Motor off first (Kospet Rock: active-low motor pin, fail-safe as its Espruino port). */
++  ret = pbl_gpio_configure(&dev->enable, PBL_GPIO_OUTPUT_INACTIVE);
++  if (ret != 0 || !pbl_gpio_is_connected(&dev->power)) {
++    return ret;
++  }
++
++  return pbl_gpio_configure(&dev->power, PBL_GPIO_OUTPUT_ACTIVE);
++}
++
++/* On/off only: no strength control (motor PWM is not allowed on the Rock). */
++static int prv_on(const struct pbl_haptics *haptics, uint8_t amplitude) {
++  return pbl_gpio_set(&prv_get(haptics)->enable, true);
++}
++
++static int prv_off(const struct pbl_haptics *haptics) {
++  return pbl_gpio_set(&prv_get(haptics)->enable, false);
++}
++
++const struct pbl_haptics_ops pbl_haptics_gpio_ops = {
++  .init = prv_init,
++  .on = prv_on,
++  .off = prv_off,
++};
++
++#include PBL_DT_INSTANCES(gpio_vibrator)
+diff --git a/drivers/haptics/gpio.dtmap.yaml b/drivers/haptics/gpio.dtmap.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d8edd4987fd56059e80e74e4f3b5a38844ec0bf
+--- /dev/null
++++ b/drivers/haptics/gpio.dtmap.yaml
+@@ -0,0 +1,12 @@
++# SPDX-FileCopyrightText: 2026 Kospet Rock port contributors
++# SPDX-License-Identifier: Apache-2.0
++
++compatible: gpio-vibrator
++config: HAPTICS_GPIO
++class: haptics
++define: PBL_HAPTICS_GPIO_DEFINE
++args:
++  - name: true
++  - gpio: enable
++  - gpio: power
++    optional: true
+diff --git a/drivers/input/CMakeLists.txt b/drivers/input/CMakeLists.txt
+index 80463404f774cfc92f0d7cc7f626e9ab548b8380..3bcd78ff307bd03a038302684332a320a433db7b 100644
+--- a/drivers/input/CMakeLists.txt
++++ b/drivers/input/CMakeLists.txt
+@@ -5,7 +5,7 @@ pbl_library()
+ pbl_library_sources(input.c)
+ pbl_library_sources_ifdef(CONFIG_INPUT_ADBS_A320 adbs_a320.c)
+ pbl_library_sources_ifdef(CONFIG_INPUT_ADC_KEYS adc_keys.c)
+-pbl_library_sources_ifdef(CONFIG_INPUT_GPIO_KEYS gpio_keys.c)
++pbl_library_sources_ifdef(CONFIG_INPUT_GPIO_KEYS gpio_keys.c gpio_keys_hold.c)
+ pbl_library_sources_ifdef(CONFIG_INPUT_ROTARY_ENCODER rotary_encoder.c)
+ pbl_library_sources_ifdef(CONFIG_INPUT_TCA8418 tca8418.c)
+ pbl_library_sources_ifdef(CONFIG_INPUT_SDL sdl/sdl.c)
+diff --git a/drivers/input/gpio_keys.c b/drivers/input/gpio_keys.c
+index 4e9adb0882e62048e97afc8c58369d31798b024d..62411f2189a8d0b241388e840709303e3f6de39e 100644
+--- a/drivers/input/gpio_keys.c
++++ b/drivers/input/gpio_keys.c
+@@ -14,6 +14,10 @@ static void prv_report(struct pbl_input_gpio_keys_key_state *state) {
+   }
+ 
+   state->pressed = pressed != 0;
++  if (state->key->hold_code != 0U) {
++    pbl_input_gpio_keys_hold_report(state);
++    return;
++  }
+   pbl_input_report_key(state->key->code, state->pressed, true);
+ }
+ 
+@@ -59,6 +63,7 @@ static int prv_key_init(const struct pbl_input_gpio_keys_key *key,
+   state->key = key;
+   state->pressed = false;
+   pbl_timer_init(&state->timer, prv_debounced);
++  pbl_input_gpio_keys_hold_init(state);
+ #ifdef CONFIG_GPIO_CAN_SLEEP
+   pbl_delayed_work_init(&state->dwork, prv_debounced_work);
+ #endif
+diff --git a/drivers/input/gpio_keys.dtmap.yaml b/drivers/input/gpio_keys.dtmap.yaml
+index bc0b2b63baba699851f2043b5dfc4d08ebe00d55..c651bd14c960bad07ad816a52114e6415c629319 100644
+--- a/drivers/input/gpio_keys.dtmap.yaml
++++ b/drivers/input/gpio_keys.dtmap.yaml
+@@ -17,3 +17,9 @@ args:
+         - prop: debounce-interval
+           default: 5
+         - flag: wakeup-source
++        - prop: hold-code
++          default: 0
++        - prop: long-code
++          default: 0
++        - prop: longer-code
++          default: 0
+diff --git a/drivers/input/gpio_keys_hold.c b/drivers/input/gpio_keys_hold.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..1590a4efd9b17bff380da32173280d8f084642e6
+--- /dev/null
++++ b/drivers/input/gpio_keys_hold.c
+@@ -0,0 +1,157 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#include <pbl/drivers/input/gpio_keys.h>
++#include <pbl/input/input.h>
++#include <pbl/util/misc.h>
++
++#include <dt-bindings/input/input.h>
++
++/*
++ * Keys with a hold code (Kospet Rock: two buttons cover the six Quick Launch slots). Per key:
++ *   tap (< HOLD_MS)                 click of code              (power: Up,     back: Down)
++ *   medium (HOLD_MS..LONG_HOLD_MS)  click of hold-code         (power: Select, back: Back)
++ *   long (>= LONG_HOLD_MS)          long-code held to release  (power: Up = "Hold Up")
++ *   with longer-code (back):        released before LONGER_HOLD_MS: a complete long press of
++ *                                   long-code ("Hold Down"); still held: longer-code held to
++ *                                   release ("Hold Back")
++ * Two keys together: Select held until both are up ("Hold Center"). User layout 2026-11-25.
++ */
++#define COMBO_CODE KEY_SELECT
++
++enum {
++  PH_IDLE,
++  PH_PRESSED,      /* down, before the hold time */
++  PH_MEDIUM,       /* past the hold time */
++  PH_LONG_PENDING, /* past the long time, longer-code key: undecided until release/longer time */
++  PH_DOWN,         /* a code is held down (s_down_code) */
++  PH_DONE,         /* part of a combination: nothing on release */
++};
++
++static uint8_t s_hold_keys_down;
++static bool s_combo;
++/* Code currently reported pressed for a hold (0: none) */
++static uint16_t s_down_code;
++
++static void prv_click(uint16_t code) {
++  pbl_input_report_key(code, true, true);
++  pbl_input_report_key(code, false, true);
++}
++
++static void prv_down(uint16_t code) {
++  s_down_code = code;
++  pbl_input_report_key(code, true, true);
++}
++
++static void prv_up(void) {
++  if (s_down_code != 0U) {
++    pbl_input_report_key(s_down_code, false, true);
++    s_down_code = 0U;
++  }
++}
++
++static void prv_synth_release(struct pbl_timer *timer) {
++  struct pbl_input_gpio_keys_key_state *state =
++      PBL_CONTAINER_OF(timer, struct pbl_input_gpio_keys_key_state, synth_timer);
++
++  if (state->synth_code != 0U) {
++    pbl_input_report_key(state->synth_code, false, true);
++    state->synth_code = 0U;
++  }
++}
++
++static void prv_held(struct pbl_timer *timer) {
++  struct pbl_input_gpio_keys_key_state *state =
++      PBL_CONTAINER_OF(timer, struct pbl_input_gpio_keys_key_state, hold_timer);
++  const struct pbl_input_gpio_keys_key *key = state->key;
++
++  if (!state->pressed || s_combo) {
++    return;
++  }
++  switch (state->phase) {
++    case PH_PRESSED:
++      state->phase = PH_MEDIUM;
++      pbl_timer_start(&state->hold_timer,
++                      PBL_MSEC(PBL_INPUT_GPIO_KEYS_LONG_HOLD_MS - PBL_INPUT_GPIO_KEYS_HOLD_MS));
++      break;
++    case PH_MEDIUM:
++      if (key->longer_code != 0U && key->long_code != 0U) {
++        state->phase = PH_LONG_PENDING;
++        pbl_timer_start(&state->hold_timer, PBL_MSEC(PBL_INPUT_GPIO_KEYS_LONGER_HOLD_MS -
++                                                     PBL_INPUT_GPIO_KEYS_LONG_HOLD_MS));
++      } else {
++        state->phase = PH_DOWN;
++        prv_down(key->long_code != 0U ? key->long_code : key->hold_code);
++      }
++      break;
++    case PH_LONG_PENDING:
++      state->phase = PH_DOWN;
++      prv_down(key->longer_code);
++      break;
++    default:
++      break;
++  }
++}
++
++void pbl_input_gpio_keys_hold_init(struct pbl_input_gpio_keys_key_state *state) {
++  state->phase = PH_IDLE;
++  state->synth_code = 0U;
++  pbl_timer_init(&state->hold_timer, prv_held);
++  pbl_timer_init(&state->synth_timer, prv_synth_release);
++}
++
++/* A debounced change of a key with a hold code (state->pressed is its new level) */
++void pbl_input_gpio_keys_hold_report(struct pbl_input_gpio_keys_key_state *state) {
++  const struct pbl_input_gpio_keys_key *key = state->key;
++
++  if (state->pressed) {
++    s_hold_keys_down++;
++    if (s_hold_keys_down >= 2U && !s_combo) {
++      s_combo = true;
++      prv_up(); /* a key already holding a code lets it go first */
++      prv_down(COMBO_CODE);
++    }
++    pbl_timer_stop(&state->hold_timer);
++    if (s_combo) {
++      state->phase = PH_DONE;
++      return;
++    }
++    state->phase = PH_PRESSED;
++    pbl_timer_start(&state->hold_timer, PBL_MSEC(PBL_INPUT_GPIO_KEYS_HOLD_MS));
++    return;
++  }
++
++  /* released */
++  if (s_hold_keys_down > 0U) {
++    s_hold_keys_down--;
++  }
++  pbl_timer_stop(&state->hold_timer);
++  if (s_combo) {
++    state->phase = PH_IDLE;
++    if (s_hold_keys_down == 0U) {
++      s_combo = false;
++      prv_up();
++    }
++    return;
++  }
++  switch (state->phase) {
++    case PH_PRESSED:
++      prv_click(key->code);
++      break;
++    case PH_MEDIUM:
++      prv_click(key->hold_code);
++      break;
++    case PH_LONG_PENDING:
++      /* a complete long press: down now, up after the long-click time has passed */
++      state->synth_code = key->long_code;
++      pbl_input_report_key(key->long_code, true, true);
++      pbl_timer_start(&state->synth_timer, PBL_MSEC(PBL_INPUT_GPIO_KEYS_SYNTH_LONG_MS));
++      break;
++    case PH_DOWN:
++      prv_up();
++      break;
++    default:
++      break;
++  }
++  state->phase = PH_IDLE;
++}
+diff --git a/drivers/input/touch/cst816/cst816.c b/drivers/input/touch/cst816/cst816.c
+index d85b78612e637eb3eb7b23563773801b71b934c8..5df1466f8e671a792772edee9fd47f24fb6e92d4 100644
+--- a/drivers/input/touch/cst816/cst816.c
++++ b/drivers/input/touch/cst816/cst816.c
+@@ -138,6 +138,23 @@ static int prv_hw_reset(const struct pbl_touch_cst816 *cst, uint32_t release_del
+ 
+   pbl_sleep_ms(release_delay_ms);
+ 
++#ifdef CONFIG_BOARD_ROCK
++  /* The Kospet Rock's CST816S runs its stock firmware (no Core Devices update): the double-click
++   * gesture is masked and gestures raise no interrupt by default, so tap/double-tap-to-wake never
++   * fired once the panel had gone idle. MotionMask: EnDClick. IrqCtl: EnTouch | EnChange |
++   * EnMotion (Bangle.js 2 uses the same; no EnTest periodic interrupt). */
++  if (release_delay_ms == CST816_POR_DELAY_TIME_MS) {
++    int cfg = prv_write(cst, 0xECU, 0x01U);
++
++    if (cfg == 0) {
++      cfg = prv_write(cst, 0xFAU, 0x70U);
++    }
++    if (cfg != 0) {
++      PBL_LOG_WRN("Touch config failed (%d)", cfg);
++    }
++  }
++#endif
++
+   return 0;
+ }
+ 
+diff --git a/drivers/sensor/accel/CMakeLists.txt b/drivers/sensor/accel/CMakeLists.txt
+index 923e507567214dad343659007196bfde17036bef..d96388189436d9075302741076f51e0f67257b64 100644
+--- a/drivers/sensor/accel/CMakeLists.txt
++++ b/drivers/sensor/accel/CMakeLists.txt
+@@ -3,4 +3,5 @@
+ 
+ pbl_library()
+ pbl_library_sources_ifdef(CONFIG_SENSOR_ACCEL_LIS2DW12 lis2dw12.c)
++pbl_library_sources_ifdef(CONFIG_SENSOR_ACCEL_SC7A20 sc7a20.c)
+ pbl_library_sources_ifdef(CONFIG_SENSOR_ACCEL_SIM sim.c)
+diff --git a/drivers/sensor/accel/Kconfig b/drivers/sensor/accel/Kconfig
+index 52809b90dda9d2f21798774d421e005309e3faea..9c5fb961ee37fb4c91fce8bc68fa401948d05b24 100644
+--- a/drivers/sensor/accel/Kconfig
++++ b/drivers/sensor/accel/Kconfig
+@@ -4,6 +4,7 @@
+ menu "Accelerometers"
+ 
+ rsource "Kconfig.lis2dw12"
++rsource "Kconfig.sc7a20"
+ rsource "Kconfig.sim"
+ 
+ module = DRIVER_SENSOR_ACCEL
+diff --git a/drivers/sensor/accel/Kconfig.sc7a20 b/drivers/sensor/accel/Kconfig.sc7a20
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e995b4f01174cfd907d808f90d605e8f8d992ad
+--- /dev/null
++++ b/drivers/sensor/accel/Kconfig.sc7a20
+@@ -0,0 +1,11 @@
++# SPDX-FileCopyrightText: 2026 Kospet Rock port contributors
++# SPDX-License-Identifier: Apache-2.0
++
++config SENSOR_ACCEL_SC7A20
++    bool "Silan SC7A20"
++    default y
++    depends on DT_HAS_SILAN_SC7A20_ENABLED
++    select I2C
++    select KERNEL_SYS_WORKQ_HIGH
++    help
++      Support for the Silan SC7A20 accelerometer (Kospet Rock).
+diff --git a/drivers/sensor/accel/sc7a20.c b/drivers/sensor/accel/sc7a20.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..214024c0f3cdb5e7b9a87b407b556af8c8a6933e
+--- /dev/null
++++ b/drivers/sensor/accel/sc7a20.c
+@@ -0,0 +1,676 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++/* Register values follow the LIS2DH-compatible map; the Rock's Espruino port drives the same part
++ * (WHO_AM_I 0x11 at 0x18). */
++
++#include <errno.h>
++
++#include <string.h>
++
++#include <pbl/devicetree.h>
++#include <pbl/drivers/i2c.h>
++#include <pbl/drivers/sensor/accel/sc7a20.h>
++#include <pbl/drivers/sensor/driver.h>
++#include <pbl/kernel/time.h>
++#include <pbl/kernel/work.h>
++#include <pbl/util/math.h>
++#include <pbl/util/misc.h>
++#include <pbl/util/size.h>
++
++#include "sc7a20_twist.h"
++
++#define REG_WHO_AM_I 0x0FU
++#define REG_CTRL1 0x20U
++#define REG_CTRL2 0x21U
++#define REG_CTRL3 0x22U
++#define REG_CTRL4 0x23U
++#define REG_CTRL5 0x24U
++#define REG_REFERENCE 0x26U
++#define REG_OUT_X_L 0x28U
++#define REG_FIFO_CTRL 0x2EU
++#define REG_FIFO_SRC 0x2FU
++#define REG_INT1_CFG 0x30U
++#define REG_INT1_SRC 0x31U
++#define REG_INT1_THS 0x32U
++#define REG_INT1_DUR 0x33U
++#define REG_INT2_CFG 0x34U
++#define REG_INT2_SRC 0x35U
++#define REG_INT2_THS 0x36U
++#define REG_INT2_DUR 0x37U
++#define REG_CLICK_CFG 0x38U
++#define REG_CLICK_SRC 0x39U
++#define REG_CLICK_THS 0x3AU
++#define REG_TIME_LIMIT 0x3BU
++#define REG_TIME_LATENCY 0x3CU
++#define REG_TIME_WINDOW 0x3DU
++
++/* CTRL2: high-pass filter (normal mode) on the click path only; IA1 runs 6D orientation on the
++ * unfiltered (gravity) signal */
++#define CTRL2_HP_CLICK_IA2 0x06U /* HP_CLICK | HP_IA2 */
++#define CTRL3_I1_CLICK 0x80U
++#define CTRL3_I1_IA1 0x40U
++#define CTRL3_I1_IA2 0x20U
++#define CTRL5_LIR_INT1_INT2 0x0AU /* LIR_INT1 | LIR_INT2 */
++#define CTRL5_FIFO_EN 0x40U
++#define FIFO_CTRL_STREAM 0x80U /* FM = stream: oldest sample dropped when full */
++#define FIFO_SRC_OVRN 0x40U
++#define FIFO_SRC_FSS 0x1FU
++#define FIFO_DEPTH 32U
++#define INT2_CFG_OR_HIGH 0x2AU   /* XHIE | YHIE | ZHIE, OR: motion beyond INT2_THS */
++/* Raise to wake: 6D movement recognition (AOI=0, 6D=1) on Z, i.e. an interrupt each time the
++ * watch turns into a screen-up (or screen-down) position. A wrist raised to read the time is a slow
++ * rotation that the high-g "shake" threshold missed 8 times out of 10 (Rock, 2026-11-18); the
++ * Rock's Espruino port also wakes on orientation (wake on twist). */
++#define INT1_CFG_6D_Z 0x70U /* 6D | ZHIE | ZLIE */
++#define INT1_SRC_IA 0x40U
++#define CLICK_CFG_DOUBLE 0x2AU /* XD | YD | ZD */
++#define CLICK_SRC_DCLICK 0x20U
++#define CLICK_SRC_IA 0x40U
++#define CLICK_THS_LIR 0x80U
++/* Event detection runs at 100 Hz: click timing below is in 10 ms steps */
++#define EVENT_ODR_US 10000U
++/* IA1, 6D zone threshold (32 mg per LSB at +-4 g): Z beyond it counts as screen up/down. 16 =
++ * 512 mg, about 60 degrees from flat (640 mg only woke a fairly flat watch, Rock 2026-11-18). */
++#define SHAKE_THS_DEFAULT 16U
++#define SHAKE_THS_HIGH 13U /* 416 mg, about 65 degrees: the "high sensitivity" setting */
++/* IA2: high-passed motion that also wakes while the screen already faces up ("I am looking at it"),
++ * 8 = 256 mg; and the |Z| that counts as facing up for it, in mg (~65 degrees from flat). */
++#define MOTION_THS_DEFAULT 8U
++#define FACING_UP_MIN_MG 400
++/* Samples the position must hold before it counts (10 ms each at 100 Hz) */
++#define SIX_D_DURATION 4U
++#define AUTO_INC 0x80U
++
++#define WHO_AM_I_VAL 0x11U
++#define CTRL1_XYZ 0x07U
++#define CTRL4_BDU_4G_HR 0x98U /* BDU, +-4 g, high resolution */
++
++/* +-4 g, 12-bit left-justified: mg = raw * 4000 / 32768 */
++#define SCALE_NUM 4000
++#define SCALE_DEN 32768
++#define RANGE_MM_S2 39227 /* 4 g */
++
++/* Frames are the chip axes in mg, int16 little-endian; 1 mg = 9806.65 um/s2 = 196133/20. The
++ * mounting (devicetree mount-matrix) turns them into the watch frame. */
++#define SC7A20_CHAN(mod, offset) \
++  PBL_SENSOR_CHAN(PBL_SENSOR_ACCEL, mod, offset, PBL_SENSOR_FMT_S16_LE, 196133, 20, -6, 0)
++
++const struct pbl_sensor_chan pbl_sc7a20_chans[3] = {
++  SC7A20_CHAN(PBL_SENSOR_MOD_X, 0),
++  SC7A20_CHAN(PBL_SENSOR_MOD_Y, 2),
++  SC7A20_CHAN(PBL_SENSOR_MOD_Z, 4),
++};
++
++/* A sample in the watch frame, mg, for the wake gestures */
++typedef struct {
++  int16_t x, y, z;
++} WatchSample;
++
++static const struct pbl_sc7a20 *prv_dev(const struct pbl_sensor *sensor) {
++  return PBL_CONTAINER_OF(sensor, const struct pbl_sc7a20, sensor);
++}
++
++static void prv_report_event(const struct pbl_sc7a20 *dev, enum pbl_sensor_event_type type,
++                             enum pbl_sensor_mod mod, int8_t direction) {
++  pbl_sensor_report_event(&dev->sensor, &(const struct pbl_sensor_event){
++                                            .type = type,
++                                            .mod = mod,
++                                            .direction = direction,
++                                            .timestamp_us = pbl_uptime_us(),
++                                          });
++}
++
++static int prv_write(const struct pbl_sc7a20 *dev, uint8_t reg, uint8_t val) {
++  return pbl_i2c_burst_write(&dev->i2c, reg, &val, 1U);
++}
++
++/* ODR code of CTRL1[7:4] for an interval: 1, 10, 25, 50, 100, 200 Hz */
++static uint8_t prv_odr(uint32_t interval_us, uint32_t *actual_us) {
++  static const struct { uint32_t us; uint8_t code; } t[] = {
++    {5000U, 6U}, {10000U, 5U}, {20000U, 4U}, {40000U, 3U}, {100000U, 2U}, {1000000U, 1U},
++  };
++
++  for (size_t i = 0U; i < PBL_ARRAY_SIZE(t); i++) {
++    if (interval_us <= t[i].us || i == PBL_ARRAY_SIZE(t) - 1U) {
++      *actual_us = t[i].us;
++      return t[i].code;
++    }
++  }
++  return 1U;
++}
++
++static void prv_irq_handler(void *arg);
++
++/* Events need 100 Hz; otherwise the requested rate. */
++static uint32_t prv_odr_request_us(const struct pbl_sc7a20_state *st) {
++  uint32_t us = st->sampling_interval_us;
++
++  if (st->double_tap && us > EVENT_ODR_US) {
++    us = EVENT_ODR_US; /* click timing is set for 100 Hz */
++  } else if (st->shake && us > 40000U) {
++    us = 40000U; /* 25 Hz: fresh data for the 80 ms twist poll */
++  }
++  return us;
++}
++
++/* Interval the hardware actually samples at (the FIFO's sample spacing). */
++static uint32_t prv_odr_interval_us(const struct pbl_sc7a20_state *st) {
++  uint32_t actual;
++
++  (void)prv_odr(prv_odr_request_us(st), &actual);
++  return actual;
++}
++
++static int prv_apply_odr(const struct pbl_sc7a20 *dev) {
++  uint32_t actual;
++
++  return prv_write(dev, REG_CTRL1,
++                   (uint8_t)(prv_odr(prv_odr_request_us(dev->state), &actual) << 4) | CTRL1_XYZ);
++}
++
++/* Route the enabled detectors to INT1. */
++static void prv_twist_arm(const struct pbl_sc7a20 *dev);
++
++static int prv_apply_events(const struct pbl_sc7a20 *dev) {
++  struct pbl_sc7a20_state *st = dev->state;
++  const uint8_t ctrl3 = st->double_tap ? CTRL3_I1_CLICK : 0U;
++  uint8_t dummy;
++  int ret;
++
++  if (ctrl3 != 0U && !st->irq_ready) {
++    ret = pbl_intc_request(&dev->irq, prv_irq_handler, (void *)dev);
++    if (ret != 0) {
++      return ret;
++    }
++    st->irq_ready = true;
++  }
++  ret = prv_apply_odr(dev);
++  if (ret == 0) {
++    ret = prv_write(dev, REG_INT1_CFG, 0U);
++  }
++  if (ret == 0) {
++    ret = prv_write(dev, REG_INT2_CFG, 0U);
++  }
++  if (ret == 0) {
++    ret = prv_write(dev, REG_CLICK_CFG, st->double_tap ? CLICK_CFG_DOUBLE : 0U);
++  }
++  if (ret == 0) {
++    ret = prv_write(dev, REG_CTRL3, ctrl3);
++  }
++  /* Reading REFERENCE resets the high-pass filter; the source reads clear latched interrupts. */
++  (void)pbl_i2c_burst_read(&dev->i2c, REG_REFERENCE, &dummy, 1U);
++  (void)pbl_i2c_burst_read(&dev->i2c, REG_INT1_SRC, &dummy, 1U);
++  (void)pbl_i2c_burst_read(&dev->i2c, REG_CLICK_SRC, &dummy, 1U);
++  if (ret == 0) {
++    ret = (ctrl3 != 0U) ? pbl_intc_enable(&dev->irq)
++          : st->irq_ready ? pbl_intc_disable(&dev->irq) : 0;
++  }
++  prv_twist_arm(dev);
++  return ret;
++}
++
++/* Watch frame from the chip frame, as the Rock's Espruino port: x = -y, y = -x, z = -z (the same
++ * as the devicetree mount-matrix, which the sensor class applies to what is reported). */
++static void prv_to_watch(int16_t cx, int16_t cy, int16_t cz, WatchSample *s) {
++  s->x = (int16_t)(-cy);
++  s->y = (int16_t)(-cx);
++  s->z = (int16_t)(-cz);
++}
++
++static int16_t prv_mg(const uint8_t *p);
++
++static void prv_work(struct pbl_work *work) {
++  struct pbl_sc7a20_state *st = PBL_CONTAINER_OF(work, struct pbl_sc7a20_state, work);
++  const struct pbl_sc7a20 *dev = st->dev;
++  uint8_t int1 = 0U, click = 0U;
++
++  pbl_sensor_lock(&dev->sensor);
++  (void)pbl_i2c_burst_read(&dev->i2c, REG_INT1_SRC, &int1, 1U);
++  (void)pbl_i2c_burst_read(&dev->i2c, REG_CLICK_SRC, &click, 1U);
++
++  if (st->double_tap && (click & (CLICK_SRC_IA | CLICK_SRC_DCLICK)) ==
++                            (CLICK_SRC_IA | CLICK_SRC_DCLICK)) {
++    /* CLICK_SRC: X 0x01, Y 0x02, Z 0x04, sign 0x08; chip axes, the sensor frame */
++    const enum pbl_sensor_mod mod = (click & 0x01U) != 0U   ? PBL_SENSOR_MOD_X
++                                    : (click & 0x02U) != 0U ? PBL_SENSOR_MOD_Y
++                                                            : PBL_SENSOR_MOD_Z;
++
++    prv_report_event(dev, PBL_SENSOR_EVENT_DOUBLE_TAP, mod, (click & 0x08U) != 0U ? -1 : 1);
++  }
++  pbl_sensor_unlock(&dev->sensor);
++}
++
++static void prv_twist_timer(struct pbl_timer *timer) {
++  struct pbl_sc7a20_state *st = PBL_CONTAINER_OF(timer, struct pbl_sc7a20_state, twist_timer);
++
++  pbl_work_submit(&pbl_sys_workq, &st->twist_work);
++}
++
++/* Poll interval: the twist cadence, but short enough that the FIFO (32 samples) never overflows
++ * while streaming (e.g. 100 Hz with double tap on). */
++static uint16_t prv_poll_ms(const struct pbl_sc7a20_state *st) {
++  uint32_t ms = st->idle_ms >= TWIST_IDLE_AFTER_MS ? TWIST_POLL_IDLE_MS : TWIST_POLL_MS;
++
++  if (st->num_samples > 0U) {
++    ms = PBL_MIN(ms, (FIFO_DEPTH - 8U) * prv_odr_interval_us(st) / 1000U);
++  }
++  return (uint16_t)PBL_MAX(ms, 20U);
++}
++
++static void prv_twist_arm(const struct pbl_sc7a20 *dev) {
++  struct pbl_sc7a20_state *st = dev->state;
++
++  if (st->shake || st->num_samples > 0U) {
++    pbl_timer_start(&st->twist_timer, PBL_MSEC(prv_poll_ms(st)));
++  } else {
++    pbl_timer_stop(&st->twist_timer);
++  }
++}
++
++/*
++ * "Look at the watch", as the Kospet Rock stock firmware wakes (FUN_0002d260, per 25 Hz sample,
++ * chip units 1 g = 1024): face up, level sideways (|x| <= 335 = 327 mg) and the 12 o'clock edge
++ * lifted towards the wearer by more than 450 (439 mg, ~26 deg) beyond the tilt it last woke at;
++ * re-armed once the watch is flat or tilted away. A slow, natural raise wakes it, which the twist
++ * (a quick flick) misses. Watch frame: chip x = -y. The sensitivity setting scales the tilt.
++ */
++#define LOOK_LEVEL_MG 327
++#define LOOK_TILT_MG 439
++
++static void prv_look(const struct pbl_sc7a20 *dev, const WatchSample *s) {
++  struct pbl_sc7a20_state *st = dev->state;
++  const int32_t tilt = -s->y; /* towards the wearer: positive */
++
++  if (!st->shake || PBL_ABS(s->x) > LOOK_LEVEL_MG || s->z >= 0) {
++    return;
++  }
++  if (tilt <= 0) {
++    st->look_base = 0;
++  } else if (tilt > st->look_base + LOOK_TILT_MG * st->twist_thresh / TWIST_THRESH_DEFAULT) {
++    st->look_base = (int16_t)tilt;
++    prv_report_event(dev, PBL_SENSOR_EVENT_SHAKE, PBL_SENSOR_MOD_X, 1); /* watch: -Y */
++  }
++}
++
++/* The stock firmware re-reads CTRL4 every 21 batches and re-initialises a part that lost its
++ * configuration (brown-out, glitch); a part that silently fell back to defaults would stop
++ * waking the watch. Here: every 25 polls (~2 s). */
++static int prv_set_num_samples(const struct pbl_sc7a20 *dev, uint32_t num_samples);
++static int prv_configure(const struct pbl_sc7a20 *dev);
++
++static void prv_health(const struct pbl_sc7a20 *dev) {
++  struct pbl_sc7a20_state *st = dev->state;
++  uint8_t ctrl4 = 0U;
++
++  if (++st->health_n < 25U) {
++    return;
++  }
++  st->health_n = 0U;
++  if (pbl_i2c_burst_read(&dev->i2c, REG_CTRL4, &ctrl4, 1U) == 0 && ctrl4 != CTRL4_BDU_4G_HR) {
++    const uint32_t n = st->num_samples;
++
++    (void)prv_configure(dev);
++    (void)prv_apply_events(dev);
++    st->num_samples = 0U; /* force the FIFO set-up again */
++    (void)prv_set_num_samples(dev, n);
++  }
++}
++
++static void prv_report_batch(const struct pbl_sc7a20 *dev, uint64_t last_us, uint32_t interval_us) {
++  struct pbl_sc7a20_state *st = dev->state;
++  uint16_t size;
++  uint8_t *buf = pbl_sensor_buf_alloc(&dev->sensor, &size);
++
++  if (buf != nullptr && size >= st->count * sizeof(st->batch[0])) {
++    memcpy(buf, st->batch, st->count * sizeof(st->batch[0]));
++    pbl_sensor_report(&dev->sensor, &(const struct pbl_sensor_batch){
++                                        .data = buf,
++                                        .chans = pbl_sc7a20_chans,
++                                        .num_chans = PBL_ARRAY_SIZE(pbl_sc7a20_chans),
++                                        .stride = sizeof(st->batch[0]),
++                                        .num_frames = st->count,
++                                        .timestamp_us = last_us,
++                                        .interval_us = interval_us,
++                                      });
++  } else if (buf != nullptr) {
++    pbl_sensor_buf_free(&dev->sensor, buf);
++  }
++  st->count = 0U;
++}
++
++/* Drain the FIFO into the batch; reports full batches. Returns the newest sample in @p s. */
++static bool prv_drain_fifo(const struct pbl_sc7a20 *dev, WatchSample *s) {
++  struct pbl_sc7a20_state *st = dev->state;
++  uint8_t src, raw[6];
++  bool got = false;
++
++  if (pbl_i2c_burst_read(&dev->i2c, REG_FIFO_SRC, &src, 1U) != 0) {
++    return false;
++  }
++  uint32_t n = (src & FIFO_SRC_OVRN) != 0U ? FIFO_DEPTH : (src & FIFO_SRC_FSS);
++  const uint32_t interval_us = prv_odr_interval_us(st);
++  const uint64_t now_us = pbl_uptime_us();
++
++  for (uint32_t i = 0U; i < n; i++) {
++    /* one sample per read: each read of the output registers pops the FIFO */
++    if (pbl_i2c_burst_read(&dev->i2c, REG_OUT_X_L | AUTO_INC, raw, sizeof(raw)) != 0) {
++      break;
++    }
++    int16_t *c = st->newest;
++
++    c[0] = prv_mg(&raw[0]);
++    c[1] = prv_mg(&raw[2]);
++    c[2] = prv_mg(&raw[4]);
++    prv_to_watch(c[0], c[1], c[2], s);
++    prv_look(dev, s);
++    got = true;
++    memcpy(st->batch[st->count], c, sizeof(st->batch[0]));
++    if (++st->count >= PBL_MIN(st->num_samples, (uint32_t)PBL_ARRAY_SIZE(st->batch))) {
++      prv_report_batch(dev, now_us - (uint64_t)(n - 1U - i) * interval_us, interval_us);
++    }
++  }
++  if (got) {
++    st->newest_us = now_us;
++  }
++  return got;
++}
++
++static void prv_twist_work(struct pbl_work *work) {
++  struct pbl_sc7a20_state *st = PBL_CONTAINER_OF(work, struct pbl_sc7a20_state, twist_work);
++  const struct pbl_sc7a20 *dev = st->dev;
++  uint8_t raw[6];
++  WatchSample s = {};
++  bool got;
++
++  pbl_sensor_lock(&dev->sensor);
++  const uint16_t interval = prv_poll_ms(st);
++  if (st->num_samples > 0U) {
++    got = prv_drain_fifo(dev, &s);
++  } else {
++    got = pbl_i2c_burst_read(&dev->i2c, REG_OUT_X_L | AUTO_INC, raw, sizeof(raw)) == 0;
++    if (got) {
++      prv_to_watch(prv_mg(&raw[0]), prv_mg(&raw[2]), prv_mg(&raw[4]), &s);
++      prv_look(dev, &s);
++    }
++  }
++  prv_health(dev);
++  if (got) {
++    const int32_t x = s.x * 8192 / 1000, y = s.y * 8192 / 1000, z = s.z * 8192 / 1000;
++    const int32_t dy = y - st->last_y;
++    const int32_t diff = PBL_ABS(x - st->last_x) + PBL_ABS(dy) + PBL_ABS(z - st->last_z);
++
++    if (st->have_last) {
++      /* power save: slow polling after a minute without movement, as Espruino */
++      st->idle_ms = (diff > TWIST_IDLE_EXIT) ? 0U
++                                             : (uint16_t)PBL_MIN(st->idle_ms + interval, TWIST_TIMER_MAX);
++    }
++    if (st->have_last && st->shake) {
++      if (pbl_sc7a20_twist(&st->twist_ms, interval, dy, y, st->twist_thresh)) {
++        prv_report_event(dev, PBL_SENSOR_EVENT_SHAKE, PBL_SENSOR_MOD_X, 1); /* watch: -Y */
++      }
++    }
++    st->last_x = x;
++    st->last_y = y;
++    st->last_z = z;
++    st->have_last = true;
++  }
++  prv_twist_arm(dev);
++  pbl_sensor_unlock(&dev->sensor);
++}
++
++static void prv_irq_handler(void *arg) {
++  const struct pbl_sc7a20 *dev = arg;
++
++  pbl_work_submit(&pbl_sys_workq, &dev->state->work);
++}
++
++static int prv_set_event(const struct pbl_sensor *sensor, enum pbl_sensor_event_type type,
++                         bool on) {
++  const struct pbl_sc7a20 *dev = prv_dev(sensor);
++
++  if (type == PBL_SENSOR_EVENT_SHAKE) {
++    dev->state->shake = on;
++  } else if (type == PBL_SENSOR_EVENT_DOUBLE_TAP) {
++    dev->state->double_tap = on;
++  } else {
++    return -ENOTSUP;
++  }
++  return prv_apply_events(dev);
++}
++
++/*
++ * The shake threshold sets how far the twist and the look must go. The accel manager maps its
++ * motion sensitivity linearly onto CONFIG_SERVICE_ACCEL_MANAGER_SHAKE_THRESHOLD_MIN..MAX; as
++ * before the port, 0 % is a twist threshold of 1200 and 100 % one of 400 (Espruino default 800).
++ */
++#define THS_MIN CONFIG_SERVICE_ACCEL_MANAGER_SHAKE_THRESHOLD_MIN
++#define THS_MAX CONFIG_SERVICE_ACCEL_MANAGER_SHAKE_THRESHOLD_MAX
++
++static int32_t prv_thresh_mm_s2(int16_t twist_thresh) {
++  const int32_t percent = (1200 - twist_thresh) / 8;
++
++  return THS_MAX - percent * (THS_MAX - THS_MIN) / 100;
++}
++
++static int prv_event_attr_set(const struct pbl_sensor *sensor, enum pbl_sensor_event_type type,
++                              enum pbl_sensor_event_attr attr, int32_t *val) {
++  struct pbl_sc7a20_state *st = prv_dev(sensor)->state;
++
++  if (type != PBL_SENSOR_EVENT_SHAKE || attr != PBL_SENSOR_EVENT_ATTR_THRESHOLD) {
++    return -ENOTSUP;
++  }
++  const int32_t percent =
++      PBL_CLAMP((THS_MAX - *val) * 100 / PBL_MAX(THS_MAX - THS_MIN, 1), 0, 100);
++
++  st->twist_thresh = (int16_t)(1200 - percent * 8);
++  *val = prv_thresh_mm_s2(st->twist_thresh);
++  return 0;
++}
++
++static int prv_event_attr_get(const struct pbl_sensor *sensor, enum pbl_sensor_event_type type,
++                              enum pbl_sensor_event_attr attr, int32_t *val) {
++  if (type != PBL_SENSOR_EVENT_SHAKE || attr != PBL_SENSOR_EVENT_ATTR_THRESHOLD) {
++    return -ENOTSUP;
++  }
++  *val = prv_thresh_mm_s2(prv_dev(sensor)->state->twist_thresh);
++  return 0;
++}
++
++/* Static configuration (also re-applied when the part lost it, see prv_health). */
++static int prv_configure(const struct pbl_sc7a20 *dev) {
++  /* Event engines: high-pass on click and IA1, IA1 latched, double-click timing at 100 Hz:
++   * tap shorter than 80 ms, 100 ms quiet, second tap within 300 ms. */
++  static const uint8_t cfg[][2] = {
++    {REG_CTRL4, CTRL4_BDU_4G_HR},
++    {REG_CTRL2, CTRL2_HP_CLICK_IA2}, {REG_CTRL5, CTRL5_LIR_INT1_INT2},
++    {REG_INT1_DUR, SIX_D_DURATION}, {REG_INT2_DUR, 1U},
++    {REG_CLICK_THS, CLICK_THS_LIR | 24U},  {REG_TIME_LIMIT, 8U},  {REG_TIME_LATENCY, 10U},
++    {REG_TIME_WINDOW, 30U},
++  };
++  int ret = 0;
++
++  for (size_t i = 0U; ret == 0 && i < PBL_ARRAY_SIZE(cfg); i++) {
++    ret = prv_write(dev, cfg[i][0], cfg[i][1]);
++  }
++  return (ret == 0) ? prv_apply_odr(dev) : ret;
++}
++
++static int prv_init(const struct pbl_sensor *sensor) {
++  const struct pbl_sc7a20 *dev = prv_dev(sensor);
++  uint8_t id;
++  uint32_t us;
++  int ret = pbl_i2c_burst_read(&dev->i2c, REG_WHO_AM_I, &id, 1U);
++
++  if (ret != 0 || id != WHO_AM_I_VAL) {
++    return -ENODEV;
++  }
++
++  struct pbl_sc7a20_state *st = dev->state;
++
++  st->dev = dev;
++  st->twist_thresh = TWIST_THRESH_DEFAULT;
++  st->latency_us = PBL_SENSOR_LATENCY_NONE;
++  pbl_timer_init(&st->twist_timer, prv_twist_timer);
++  pbl_work_init(&st->twist_work, prv_twist_work);
++  pbl_work_init(&st->work, prv_work);
++
++  (void)prv_odr(40000U, &us);
++  st->sampling_interval_us = us;
++  ret = prv_configure(dev);
++  /* INT1 is requested on first use (prv_apply_events), not during device init: with it set up
++   * here the colour build hung at the next device (qspi) at boot (Rock, 2026-11-18). */
++
++  return ret;
++}
++
++/*
++ * Streaming: FIFO in stream mode, drained by the poll that also runs wake on twist (no FIFO
++ * interrupt: one timer for both, and INT1 latching proved unreliable on the Rock).
++ */
++static int prv_set_num_samples(const struct pbl_sc7a20 *dev, uint32_t num_samples) {
++  struct pbl_sc7a20_state *st = dev->state;
++  const bool on = num_samples > 0U;
++  int ret = 0;
++
++  if (on != (st->num_samples > 0U)) {
++    ret = prv_write(dev, REG_FIFO_CTRL, 0U); /* bypass: empties the FIFO */
++    if (ret == 0) {
++      ret = prv_write(dev, REG_CTRL5, CTRL5_LIR_INT1_INT2 | (on ? CTRL5_FIFO_EN : 0U));
++    }
++    if (ret == 0 && on) {
++      ret = prv_write(dev, REG_FIFO_CTRL, FIFO_CTRL_STREAM);
++    }
++    st->count = 0U;
++  }
++  st->num_samples = (ret == 0) ? PBL_MIN(num_samples, (uint32_t)PBL_ARRAY_SIZE(st->batch)) : 0U;
++  prv_twist_arm(dev);
++  return ret;
++}
++
++/* Frames batched for the requested latency, 0 for no batches (nothing requested) */
++static uint32_t prv_latency_frames(const struct pbl_sc7a20_state *st) {
++  if (st->req_interval_us == 0U) {
++    return 0U;
++  }
++  return pbl_sensor_latency_to_frames(st->latency_us, prv_odr_interval_us(st),
++                                      PBL_ARRAY_SIZE(st->batch));
++}
++
++static int prv_attr_set(const struct pbl_sensor *sensor, struct pbl_sensor_chan_spec spec,
++                        enum pbl_sensor_attr attr, int32_t *val) {
++  const struct pbl_sc7a20 *dev = prv_dev(sensor);
++  struct pbl_sc7a20_state *st = dev->state;
++  uint32_t us;
++  int ret;
++
++  switch (attr) {
++    case PBL_SENSOR_ATTR_SAMPLING_FREQUENCY:
++      if (*val < 0) {
++        return -EINVAL;
++      }
++      st->req_interval_us = (*val > 0) ? pbl_sensor_mhz_to_us(*val) : 0U;
++      (void)prv_odr((st->req_interval_us > 0U) ? st->req_interval_us : 40000U, &us);
++      st->sampling_interval_us = us;
++      ret = prv_apply_odr(dev);
++      if (ret == 0) {
++        ret = prv_set_num_samples(dev, prv_latency_frames(st));
++      }
++      *val = (st->req_interval_us > 0U) ? pbl_sensor_us_to_mhz(us) : 0;
++      return ret;
++    case PBL_SENSOR_ATTR_REPORT_LATENCY:
++      st->latency_us = (*val < 0) ? PBL_SENSOR_LATENCY_NONE : *val;
++      ret = prv_set_num_samples(dev, prv_latency_frames(st));
++      *val = (st->latency_us < 0 || st->req_interval_us == 0U)
++                 ? st->latency_us
++                 : (int32_t)(st->num_samples * prv_odr_interval_us(st));
++      return ret;
++    case PBL_SENSOR_ATTR_RANGE:
++      *val = RANGE_MM_S2; /* fixed: the gestures and the configuration self-check assume 4 g */
++      return 0;
++    default:
++      return -ENOTSUP;
++  }
++}
++
++static int prv_attr_get(const struct pbl_sensor *sensor, struct pbl_sensor_chan_spec spec,
++                        enum pbl_sensor_attr attr, int32_t *val) {
++  const struct pbl_sc7a20_state *st = prv_dev(sensor)->state;
++
++  switch (attr) {
++    case PBL_SENSOR_ATTR_SAMPLING_FREQUENCY:
++      *val = (st->req_interval_us > 0U) ? pbl_sensor_us_to_mhz(st->sampling_interval_us) : 0;
++      return 0;
++    case PBL_SENSOR_ATTR_REPORT_LATENCY:
++      *val = (st->latency_us < 0 || st->req_interval_us == 0U)
++                 ? st->latency_us
++                 : (int32_t)(st->num_samples * prv_odr_interval_us(st));
++      return 0;
++    case PBL_SENSOR_ATTR_BATCH_MAX:
++      *val = PBL_ARRAY_SIZE(st->batch);
++      return 0;
++    case PBL_SENSOR_ATTR_RANGE:
++      *val = RANGE_MM_S2;
++      return 0;
++    default:
++      return -ENOTSUP;
++  }
++}
++
++static int16_t prv_mg(const uint8_t *p) {
++  return (int16_t)(((int32_t)(int16_t)(p[0] | (p[1] << 8)) * SCALE_NUM) / SCALE_DEN);
++}
++
++static int prv_read(const struct pbl_sensor *sensor, enum pbl_sensor_type type,
++                    struct pbl_sensor_frame *frame) {
++  const struct pbl_sc7a20 *dev = prv_dev(sensor);
++  struct pbl_sc7a20_state *st = dev->state;
++  int16_t c[3];
++  uint8_t raw[6];
++
++  frame->chans = pbl_sc7a20_chans;
++  frame->num_chans = PBL_ARRAY_SIZE(pbl_sc7a20_chans);
++  if (st->num_samples > 0U) {
++    /* streaming: reading the output registers would steal a FIFO sample */
++    WatchSample s;
++
++    (void)prv_drain_fifo(dev, &s);
++    memcpy(frame->data, st->newest, sizeof(st->newest));
++    frame->timestamp_us = st->newest_us;
++    return 0;
++  }
++  int ret = pbl_i2c_burst_read(&dev->i2c, REG_OUT_X_L | AUTO_INC, raw, sizeof(raw));
++
++  if (ret != 0) {
++    return ret;
++  }
++  c[0] = prv_mg(&raw[0]);
++  c[1] = prv_mg(&raw[2]);
++  c[2] = prv_mg(&raw[4]);
++  memcpy(frame->data, c, sizeof(c));
++  frame->timestamp_us = pbl_uptime_us();
++  return 0;
++}
++
++static int prv_flush(const struct pbl_sensor *sensor) {
++  const struct pbl_sc7a20 *dev = prv_dev(sensor);
++  WatchSample s;
++
++  if (dev->state->num_samples > 0U) {
++    (void)prv_drain_fifo(dev, &s);
++  }
++  return 0;
++}
++
++const struct pbl_sensor_ops pbl_sc7a20_ops = {
++  .init = prv_init,
++  .read = prv_read,
++  .attr_set = prv_attr_set,
++  .attr_get = prv_attr_get,
++  .set_event = prv_set_event,
++  .event_attr_set = prv_event_attr_set,
++  .event_attr_get = prv_event_attr_get,
++  .flush = prv_flush,
++};
++
++#include PBL_DT_INSTANCES(silan_sc7a20)
+diff --git a/drivers/sensor/accel/sc7a20.dtmap.yaml b/drivers/sensor/accel/sc7a20.dtmap.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..f051b9a2ceeb5d943e120121cf181cab515d327f
+--- /dev/null
++++ b/drivers/sensor/accel/sc7a20.dtmap.yaml
+@@ -0,0 +1,14 @@
++# SPDX-FileCopyrightText: 2026 Kospet Rock port contributors
++# SPDX-License-Identifier: Apache-2.0
++
++compatible: silan,sc7a20
++config: SENSOR_ACCEL_SC7A20
++class: sensor
++define: PBL_SC7A20_DEFINE
++args:
++  - parent: i2c
++  - reg: 0
++  - strings: mount-matrix
++    default: [1, 0, 0, 0, 1, 0, 0, 0, 1]
++    wrap: PBL_SENSOR_MOUNT_MATRIX
++  - irq: 0
+diff --git a/drivers/sensor/accel/sc7a20_twist.h b/drivers/sensor/accel/sc7a20_twist.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..baed016cb9382a704b56ab69dfe7b4320b0f1299
+--- /dev/null
++++ b/drivers/sensor/accel/sc7a20_twist.h
+@@ -0,0 +1,44 @@
++/* SPDX-FileCopyrightText: 2019 Gordon Williams, Pur3 Ltd */
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: MPL-2.0 */
++
++/* This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of
++ * the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++#pragma once
++
++#include <stdint.h>
++
++#include <pbl/util/math.h>
++
++/*
++ * Wake on twist, ported from Espruino (libs/banglejs/jswrap_bangle.c), which the Rock's Espruino
++ * port runs: poll every 80 ms (800 ms after 60 s without movement); Y in Bangle units (8192 = 1 g,
++ * same axis mapping). A rise of Y by more than the threshold arms it; a fall by more than the
++ * threshold within 1 s while Y < -800 (screen facing up) is a twist. Defaults as Bangle.js 2:
++ * threshold 800, maxY -800, timeout 1000 ms. Reported as a shake on Y (motion backlight).
++ */
++#define TWIST_POLL_MS 80U
++#define TWIST_POLL_IDLE_MS 800U
++#define TWIST_IDLE_AFTER_MS 60000U
++#define TWIST_IDLE_EXIT 1638 /* 0.2 g */
++#define TWIST_MAXY (-800)
++#define TWIST_TIMEOUT_MS 1000U
++#define TWIST_TIMER_MAX 60000U
++#define TWIST_THRESH_DEFAULT 800
++
++/* timer_ms: since Y last rose past the threshold. dy: change of Y over the last interval_ms. */
++static inline bool pbl_sc7a20_twist(uint16_t *timer_ms, uint16_t interval_ms, int32_t dy, int32_t y,
++                                    int16_t thresh) {
++  if (*timer_ms < TWIST_TIMER_MAX) {
++    *timer_ms = (uint16_t)PBL_MIN(*timer_ms + interval_ms, TWIST_TIMER_MAX);
++  }
++  if (dy > thresh) {
++    *timer_ms = 0U;
++  }
++  if (dy < -thresh && *timer_ms < TWIST_TIMEOUT_MS && y < TWIST_MAXY) {
++    *timer_ms = TWIST_TIMER_MAX; /* not again until Y rises past the threshold */
++    return true;
++  }
++  return false;
++}
+diff --git a/drivers/sensor/ppg/CMakeLists.txt b/drivers/sensor/ppg/CMakeLists.txt
+index 455bd54e7961f6161cf9e18b65c9083e1a663bbe..1633798830c1ed912912694db7b150ea6df86d5b 100644
+--- a/drivers/sensor/ppg/CMakeLists.txt
++++ b/drivers/sensor/ppg/CMakeLists.txt
+@@ -3,4 +3,5 @@
+ 
+ pbl_library()
+ pbl_library_sources_ifdef(CONFIG_SENSOR_PPG_GH3X2X gh3x2x.c)
++pbl_library_sources_ifdef(CONFIG_SENSOR_PPG_HRS3603 hrs3603.c hrs3603_alg.c)
+ pbl_library_sources_ifdef(CONFIG_SENSOR_PPG_SIM sim.c)
+diff --git a/drivers/sensor/ppg/Kconfig b/drivers/sensor/ppg/Kconfig
+index 3241545c677dcccf03107f3b18c765dd73d5374b..368e0579742ff4e9749b7ae6c7579ad5b31e634c 100644
+--- a/drivers/sensor/ppg/Kconfig
++++ b/drivers/sensor/ppg/Kconfig
+@@ -4,6 +4,7 @@
+ menu "PPG front ends"
+ 
+ rsource "Kconfig.gh3x2x"
++rsource "Kconfig.hrs3603"
+ rsource "Kconfig.sim"
+ 
+ module = DRIVER_SENSOR_PPG
+diff --git a/drivers/sensor/ppg/Kconfig.hrs3603 b/drivers/sensor/ppg/Kconfig.hrs3603
+new file mode 100644
+index 0000000000000000000000000000000000000000..a6568cf41c350797c7e964f5f3bc542374636ff6
+--- /dev/null
++++ b/drivers/sensor/ppg/Kconfig.hrs3603
+@@ -0,0 +1,20 @@
++# SPDX-FileCopyrightText: 2026 Kospet Rock port contributors
++# SPDX-License-Identifier: Apache-2.0
++
++config SENSOR_PPG_HRS3603
++    bool "Tianyihexin HRS3603/HX3603"
++    default y
++    depends on DT_HAS_TYHX_HRS3603_ENABLED
++    select GPIO
++    select I2C
++    help
++      PPG front end of the Kospet Rock's HRS3603 (I2C 0x44): driver reconstructed from the stock
++      firmware, 16 Hz FIFO.
++
++config HRM_BACKEND_HRS3603
++    bool "HRS3603 heart rate estimator"
++    default y
++    depends on SENSOR_PPG_HRS3603 && !HRM_BACKEND_SIM
++    select HRM_BACKEND
++    help
++      Spectral heart rate estimator with accelerometer motion cancelling, for the HRS3603.
+diff --git a/drivers/sensor/ppg/hrs3603.c b/drivers/sensor/ppg/hrs3603.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..a97795609c04fd1ed8621a8ec862ac6fc7a58b5d
+--- /dev/null
++++ b/drivers/sensor/ppg/hrs3603.c
+@@ -0,0 +1,590 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++/*
++ * HRS3603/HX3603 heart rate (Kospet Rock, I2C 0x44). Sensor handling reconstructed from the Rock's
++ * stock firmware MOY-NAY5-2.0.3 (addresses: reports/HRS3603_STOCK_RE.md):
++ *   - registers: base init FUN_0003bba0, then config(level 4) FUN_0003e324 phases 0 and 1;
++ *   - FIFO: 16 samples per INT (0x1F = 16), each "write 0x23=1, read 3 bytes at 0x21", 21 bits,
++ *     above 600000 invalid (FUN_0003d884); the INT is P1.08 (FUN_0002e898(40));
++ *   - DC loop FUN_0003d94c/FUN_0003e66c on the raw LED phase (0xA0 bytes 0-2): >= 450000 raise
++ *     register 0x06 by the gain's step (4 at gain index 6), <= 200000 lower it, bounds 3..124;
++ *   - contact FUN_0003cab8: second phase pair 0xA6 difference above 5000 twice = worn.
++ * A PPG front end of the sensor class: one green intensity channel at 16 Hz (0 marks an invalid
++ * sample). Its gain and LED current stay at the stock values and are reported as fixed, so the HRM
++ * service's AGC leaves the stock DC loop in charge. The rate comes from the hrs3603_alg backend.
++ */
++
++#include <stdlib.h>
++#include <string.h>
++
++#include <errno.h>
++
++#include <pbl/devicetree.h>
++#include <pbl/drivers/sensor/driver.h>
++#include <pbl/drivers/sensor/ppg/hrs3603.h>
++#include <pbl/kernel/delay.h>
++#include <pbl/kernel/time.h>
++#include <pbl/util/math.h>
++#include <pbl/util/misc.h>
++#include <pbl/util/byteorder.h>
++#include <pbl/util/size.h>
++
++#define REG_ID 0x00U
++#define ID_HRS3603 0x23U
++#define REG_DC 0x06U
++#define REG_FIFO_DATA 0x21U
++#define REG_FIFO_POP 0x23U
++#define REG_PPG 0xA0U
++#define REG_PPG2 0xA6U
++
++#define FS_NOMINAL 16.0f       /* stock: 32000 / 16 = 2000 = 0x07D0 in 0x10/0x11 */
++#define FIFO_BATCH 16U         /* stock: 0x1F = 0x10 */
++#define FIFO_MAX 600000U
++#define DC_HIGH 450000U
++#define DC_LOW 200000U
++#define DC_MAX 124U            /* stock: raises only below 0x7C */
++#define DC_MIN 3U              /* stock: lowers only above 3 */
++#define WORN_IR 5000U
++#define BATCH_MIN_MS 600U      /* INT on both edges: one batch per edge pair */
++#define IRQ_TIMEOUT_MS 3000U   /* no batch for this long: polling */
++#define POLL_MS 62U
++/* Off the wrist the LED goes out: batches (1 s) without contact before the rest, the same for a
++ * short look, and the rest before one. A watch that hasn't moved since the last look is still where
++ * it was, so the next look waits for the accelerometer. */
++#define OFF_BATCHES 5U
++#define LOOK_BATCHES 2U
++#define REST_MS 10000U
++#define MOVED_MG 100
++
++/* Stock heart-rate mode: FUN_0003bba0, then FUN_0003e324(4, 0) and (4, 1), in order. */
++static const uint8_t s_base[][2] = {
++  {0x1e, 0x00}, {0x1a, 0x12}, {0x10, 0xd0}, {0x11, 0x07}, {0x01, 0x07}, {0x02, 0x06},
++  {0x03, 0x07}, {0x04, 0x03}, {0x08, 0x2a}, {0x09, 0x0a}, {0x1c, 0x0f}, {0x06, 0x00},
++  {0x07, 0x11}, {0x0a, 0x2f}, {0x0b, 0x23}, {0x0c, 0x07}, {0xc4, 0xff}, {0x0d, 0x57},
++  {0x0e, 0x0f}, {0x1b, 0x7f}, {0xc2, 0x10}, {0xc3, 0x00}, {0x18, 0x03}, {0x13, 0x00},
++  {0x1e, 0x02}, {0x1f, 0x10}, {0x20, 0x04},
++};
++/* config(level 4): gain index 6, LED code 2, DC 0 */
++#define START_GAIN 6U
++#define START_LED 2U
++static const uint8_t s_hr_mode[][2] = {
++  {0x06, 0x00}, {0x0c, 0x07}, {0x0d, (START_GAIN << 4) | 7}, {0x0b, 0x20 | START_LED},
++  {0x03, 0x0f}, {0x08, 0x18}, {0x09, 0x0a}, {0x0a, 0x8c}, {0x01, 0x07}, {0x02, 0x06},
++  {0x1c, 0x2f}, {0x10, 0xd0}, {0x11, 0x07}, {0x13, 0x00},
++  /* phase 1 */
++  {0x03, 0x0f}, {0x01, 0x07}, {0x02, 0x06}, {0x1c, 0x2f}, {0x10, 0xd0}, {0x11, 0x07},
++  {0x13, 0x00},
++};
++
++/* Fixed front end settings, for the HRM service (no AGC: the stock DC loop runs instead) */
++#define GAIN_OHM 250000
++#define LED_UA 20000
++static const int32_t s_gain_ohm[] = {GAIN_OHM};
++static const int32_t s_led_ua[] = {LED_UA, LED_UA};
++
++const struct pbl_sensor_chan pbl_hrs3603_chans[1] = {
++  PBL_SENSOR_CHAN(PBL_SENSOR_INTENSITY, PBL_SENSOR_MOD_LIGHT_GREEN, 0, PBL_SENSOR_FMT_S24_LE, 1, 1,
++                  0, 0),
++};
++
++
++static const struct pbl_hrs3603 *s_dev;
++
++static int prv_write(const struct pbl_hrs3603 *dev, uint8_t reg, uint8_t val) {
++  return pbl_i2c_reg_write_byte(&dev->i2c, reg, val);
++}
++
++static int prv_table(const struct pbl_hrs3603 *dev, const uint8_t (*t)[2], size_t n) {
++  for (size_t i = 0U; i < n; i++) {
++    const int ret = prv_write(dev, t[i][0], t[i][1]);
++
++    if (ret != 0) {
++      return ret;
++    }
++  }
++  return 0;
++}
++
++static void prv_sleep(const struct pbl_hrs3603 *dev) {
++  (void)prv_write(dev, 0x01U, 0x01U);
++  (void)prv_write(dev, 0x02U, 0x01U);
++  pbl_sleep_ms(50);
++  (void)prv_write(dev, 0x1aU, 0x13U);
++}
++
++/* Phase pair at @p reg: returns first - second (0 if not positive), first in @p p0. */
++static uint32_t prv_phases(const struct pbl_hrs3603 *dev, uint8_t reg, uint32_t *p0) {
++  uint8_t d[6];
++
++  if (pbl_i2c_burst_read(&dev->i2c, reg, d, sizeof(d)) != 0) {
++    *p0 = 0U;
++    return 0U;
++  }
++  const uint32_t a = d[0] | ((uint32_t)d[1] << 8) | ((uint32_t)d[2] << 16);
++  const uint32_t b = d[3] | ((uint32_t)d[4] << 8) | ((uint32_t)d[5] << 16);
++
++  *p0 = a;
++  return (a > b) ? a - b : 0U;
++}
++
++/* Stock DC step per gain index (FUN_0003e66c). */
++static uint8_t prv_dc_step(uint8_t gain) {
++  static const uint8_t step[] = {64, 32, 16, 8, 4, 2, 4, 1};
++
++  return (gain < PBL_ARRAY_SIZE(step)) ? step[gain] : 1U;
++}
++
++/* Once per batch: DC loop on the raw LED phase, contact on the second pair. */
++static void prv_housekeeping(const struct pbl_hrs3603 *dev, bool have_signal) {
++  struct pbl_hrs3603_state *st = dev->state;
++  uint32_t p0, ir_first;
++  const uint32_t ir = prv_phases(dev, REG_PPG2, &ir_first);
++
++  (void)prv_phases(dev, REG_PPG, &p0);
++  st->diag.p0 = p0;
++  st->diag.ir = ir;
++
++  if (p0 != 0U) {
++    const uint8_t step = prv_dc_step(st->gain);
++    uint8_t dc = st->dc;
++
++    /* raise also without a valid sample: when saturated, every FIFO sample is invalid */
++    if (p0 >= DC_HIGH && dc < DC_MAX) {
++      dc = (uint8_t)PBL_MIN(dc + step, 127U);
++    } else if (have_signal && p0 <= DC_LOW && dc > DC_MIN) {
++      dc = (uint8_t)((dc > step) ? (unsigned)(dc - step) : 0U);
++    }
++    if (dc != st->dc && prv_write(dev, REG_DC, dc) == 0) {
++      st->dc = dc;
++      st->diag.dc_changes++;
++    }
++  }
++  st->diag.dc = st->dc;
++
++  /* two batches in a row to change state, as the stock; a fresh estimate once worn */
++  st->off_batches = (ir > WORN_IR) ? 0U : (uint8_t)(st->off_batches + 1U);
++  if (ir > WORN_IR) {
++    st->off_n = 0U;
++    if (!st->diag.worn && ++st->worn_n >= 2U) {
++      st->diag.worn = true;
++    }
++  } else {
++    st->worn_n = 0U;
++    if (st->diag.worn && ++st->off_n >= 2U) {
++      st->diag.worn = false;
++    }
++  }
++}
++
++/* Samples to the sensor class, as one batch ending now */
++static void prv_push(const struct pbl_hrs3603 *dev, const int32_t *ppg, uint32_t n) {
++  struct pbl_hrs3603_state *st = dev->state;
++  uint8_t *buf = pbl_sensor_buf_alloc(&dev->sensor, nullptr);
++
++  for (uint32_t i = 0U; i < n; i++) {
++    if (ppg[i] == 0) {
++      st->diag.invalid++;
++    }
++  }
++  if (buf == nullptr) {
++    return;
++  }
++  for (uint32_t i = 0U; i < n; i++) {
++    pbl_put_le24((uint32_t)ppg[i], &buf[i * 3U]);
++  }
++  pbl_sensor_report(&dev->sensor, &(const struct pbl_sensor_batch){
++                                      .data = buf,
++                                      .chans = pbl_hrs3603_chans,
++                                      .num_chans = 1U,
++                                      .stride = 3U,
++                                      .num_frames = (uint16_t)n,
++                                      .timestamp_us = pbl_uptime_us(),
++                                      .interval_us = (uint32_t)(1000000.0f / st->diag.fs),
++                                    });
++}
++
++/* FIFO batch (stock FUN_0003d884) after an INT edge. */
++static void prv_fifo_batch(const struct pbl_hrs3603 *dev) {
++  struct pbl_hrs3603_state *st = dev->state;
++  const uint64_t now = pbl_uptime_ticks();
++  const uint32_t since_ms = (uint32_t)pbl_ticks_to_ms((pbl_tick_t)(now - st->last_batch_ticks));
++  int32_t ppg[FIFO_BATCH];
++
++  if (st->last_batch_ticks != 0U && since_ms < BATCH_MIN_MS) {
++    return; /* the other edge of the same pulse */
++  }
++  for (uint32_t i = 0U; i < FIFO_BATCH; i++) {
++    uint8_t d[3] = {0};
++
++    (void)prv_write(dev, REG_FIFO_POP, 0x01U);
++    (void)pbl_i2c_burst_read(&dev->i2c, REG_FIFO_DATA, d, sizeof(d));
++    const uint32_t v = d[0] | ((uint32_t)d[1] << 8) | ((uint32_t)(d[2] & 0x1fU) << 16);
++
++    ppg[i] = (v > FIFO_MAX) ? 0 : (int32_t)v;
++  }
++  /* measured rate: 16 samples per batch interval. Intervals far from the expected second mean
++   * the INT is not the 16-sample FIFO threshold this driver assumes: three in a row, poll. */
++  if (st->last_batch_ticks != 0U) {
++    const float fs = (float)FIFO_BATCH * 1000.0f / (float)since_ms;
++
++    if (fs > 12.8f && fs < 20.0f) {
++      st->odd_batches = 0U;
++      st->diag.fs += 0.1f * (fs - st->diag.fs);
++    } else if (++st->odd_batches >= 3U) {
++      st->fifo_failed = true;
++    }
++  }
++  st->last_batch_ticks = now;
++  st->diag.batches++;
++  prv_housekeeping(dev, ppg[0] != 0);
++  prv_push(dev, ppg, FIFO_BATCH);
++}
++
++/* Fallback: 0xA0 at ~16 Hz; samples the timer missed are filled as invalid (held) so the
++ * estimator's time base stays right. */
++static void prv_poll(const struct pbl_hrs3603 *dev) {
++  struct pbl_hrs3603_state *st = dev->state;
++  const uint64_t now = pbl_uptime_ticks();
++  const uint32_t due = (uint32_t)(pbl_ticks_to_ms((pbl_tick_t)(now - st->poll_t0_ticks)) *
++                                  FS_NOMINAL / 1000.0f);
++  uint32_t p0;
++  const uint32_t v = prv_phases(dev, REG_PPG, &p0);
++  int32_t ppg[FIFO_BATCH];
++  uint32_t n = 0U;
++
++  while (st->poll_done < due && n < FIFO_BATCH) {
++    ppg[n++] = 0; /* missed */
++    st->poll_done++;
++    st->diag.gaps++;
++  }
++  if (n > 0U) {
++    ppg[n - 1U] = (int32_t)v; /* the newest slot gets the reading */
++    st->diag.gaps--;
++  }
++  st->poll_done = PBL_MAX(st->poll_done, due);
++  if ((st->diag.batches++ % 16U) == 0U) {
++    prv_housekeeping(dev, v != 0U);
++  }
++  if (n > 0U) {
++    prv_push(dev, ppg, n);
++  }
++}
++
++static int prv_enable(const struct pbl_hrs3603 *dev);
++
++static bool prv_rested(const struct pbl_hrs3603_state *st) {
++  return pbl_ticks_to_ms((pbl_tick_t)(pbl_uptime_ticks() - st->rest_ticks)) >= REST_MS;
++}
++
++/* LED off until the next look. The session goes on: to the HRM service it is just a quiet sensor,
++ * after the backend's off-wrist reports. */
++static void prv_rest(const struct pbl_hrs3603 *dev) {
++  struct pbl_hrs3603_state *st = dev->state;
++
++  if (st->irq_ready) {
++    (void)pbl_intc_disable(&dev->irq);
++  }
++  st->mode = HRS3603_MODE_REST;
++  st->rest_ticks = pbl_uptime_ticks();
++  prv_sleep(dev);
++  pbl_timer_start(&st->timer, PBL_MSEC(REST_MS));
++}
++
++static void prv_work(struct pbl_work *work) {
++  const struct pbl_hrs3603 *dev = s_dev;
++  struct pbl_hrs3603_state *st = dev->state;
++
++  pbl_sensor_lock(&dev->sensor);
++  if (!st->enabled) {
++    pbl_sensor_unlock(&dev->sensor);
++    return;
++  }
++  if (st->mode == HRS3603_MODE_REST) {
++    if (st->moved && prv_rested(st)) {
++      st->enabled = false;
++      if (prv_enable(dev) == 0) {
++        st->off_limit = LOOK_BATCHES;
++        st->moved = false;
++      } else {
++        st->enabled = true; /* the bus failed: still resting, try at the next look */
++        prv_rest(dev);
++      }
++    }
++    pbl_sensor_unlock(&dev->sensor);
++    return;
++  }
++  if (st->mode == HRS3603_MODE_FIFO) {
++    if (st->irq_pending) {
++      st->irq_pending = false;
++      prv_fifo_batch(dev);
++    }
++    const uint64_t ref = (st->last_batch_ticks != 0U) ? st->last_batch_ticks : st->enable_ticks;
++
++    if (st->fifo_failed ||
++        pbl_ticks_to_ms((pbl_tick_t)(pbl_uptime_ticks() - ref)) > IRQ_TIMEOUT_MS) {
++      /* no FIFO interrupts: the INT is not where the stock firmware has it, or not wired */
++      if (st->irq_ready) {
++        (void)pbl_intc_disable(&dev->irq);
++      }
++      st->mode = HRS3603_MODE_POLL;
++      st->poll_t0_ticks = pbl_uptime_ticks();
++      st->poll_done = 0U;
++    }
++    pbl_timer_start(&st->timer, PBL_MSEC(500));
++  } else {
++    prv_poll(dev);
++    pbl_timer_start(&st->timer, PBL_MSEC(POLL_MS));
++  }
++  if (st->diag.worn) {
++    st->off_limit = OFF_BATCHES;
++  } else if (st->off_batches >= st->off_limit) {
++    prv_rest(dev);
++  }
++  st->diag.mode = st->mode;
++  pbl_sensor_unlock(&dev->sensor);
++}
++
++static void prv_timer(struct pbl_timer *timer) {
++  pbl_work_submit(&pbl_sys_workq, &s_dev->state->work);
++}
++
++static void prv_irq(void *arg) {
++  struct pbl_hrs3603_state *st = s_dev->state;
++
++  st->irq_pending = true;
++  st->diag.irqs++;
++  pbl_work_submit(&pbl_sys_workq, &st->work);
++}
++
++static int prv_init(const struct pbl_sensor *sensor) {
++  const struct pbl_hrs3603 *dev = PBL_CONTAINER_OF(sensor, const struct pbl_hrs3603, sensor);
++  struct pbl_hrs3603_state *st = dev->state;
++  uint8_t id = 0U;
++
++  s_dev = dev;
++  pbl_timer_init(&st->timer, prv_timer);
++  pbl_work_init(&st->work, prv_work);
++  st->diag.fs = FS_NOMINAL;
++  /* the first access can return garbage: read the ID twice */
++  (void)pbl_i2c_reg_read_byte(&dev->i2c, REG_ID, &id);
++  st->present = pbl_i2c_reg_read_byte(&dev->i2c, REG_ID, &id) == 0 && id == ID_HRS3603;
++  if (!st->present) {
++    return -ENODEV;
++  }
++  prv_sleep(dev); /* never left lit by a previous firmware */
++  return 0;
++}
++
++/* The INT is requested on first use, not at boot (a GPIO interrupt requested during device init
++ * hung the Rock's colour build, SC7A20 2026-11-18). */
++static bool prv_irq_setup(const struct pbl_hrs3603 *dev) {
++  struct pbl_hrs3603_state *st = dev->state;
++
++  if (dev->irq.intc == NULL) {
++    return false;
++  }
++  if (!st->irq_ready) {
++    if (pbl_gpio_configure(&dev->irq_input, PBL_GPIO_INPUT) != 0 ||
++        pbl_intc_request(&dev->irq, prv_irq, nullptr) != 0) {
++      return false;
++    }
++    st->irq_ready = true;
++  }
++  return pbl_intc_enable(&dev->irq) == 0;
++}
++
++/* Only a part that identified as 0x23 is ever written. */
++static int prv_enable(const struct pbl_hrs3603 *dev) {
++  struct pbl_hrs3603_state *st = dev->state;
++
++  if (!st->present) {
++    return -ENODEV;
++  }
++  if (st->enabled) {
++    return 0;
++  }
++  if (prv_table(dev, s_base, PBL_ARRAY_SIZE(s_base)) != 0 ||
++      prv_table(dev, s_hr_mode, PBL_ARRAY_SIZE(s_hr_mode)) != 0) {
++    prv_sleep(dev);
++    return -EIO;
++  }
++  st->gain = START_GAIN;
++  st->led = START_LED;
++  st->dc = 0U;
++  st->worn_n = st->off_n = st->off_batches = 0U;
++  st->off_limit = OFF_BATCHES;
++  st->moved = true; /* the first look after a rest doesn't wait */
++  st->last_batch_ticks = 0U;
++  st->enable_ticks = pbl_uptime_ticks();
++  st->poll_t0_ticks = st->enable_ticks;
++  st->poll_done = 0U;
++  st->irq_pending = false;
++  st->odd_batches = 0U;
++  st->fifo_failed = false;
++  memset(&st->diag, 0, sizeof(st->diag));
++  st->diag.fs = FS_NOMINAL;
++  st->mode = prv_irq_setup(dev) ? HRS3603_MODE_FIFO : HRS3603_MODE_POLL;
++  st->diag.mode = st->mode;
++  st->enabled = true;
++  pbl_timer_start(&st->timer, PBL_MSEC(st->mode == HRS3603_MODE_FIFO ? 500 : POLL_MS));
++  return 0;
++}
++
++static void prv_disable(const struct pbl_hrs3603 *dev) {
++  struct pbl_hrs3603_state *st = dev->state;
++
++  if (!st->enabled) {
++    return;
++  }
++  st->enabled = false;
++  pbl_timer_stop(&st->timer);
++  if (st->irq_ready) {
++    (void)pbl_intc_disable(&dev->irq);
++  }
++  st->mode = HRS3603_MODE_OFF;
++  st->diag.mode = st->mode;
++  prv_sleep(dev);
++}
++
++/* Sampling runs while a sampling frequency and a report latency are both set. */
++static int prv_update(const struct pbl_hrs3603 *dev) {
++  struct pbl_hrs3603_state *st = dev->state;
++
++  if (st->req_mhz > 0 && st->latency_us >= 0) {
++    return prv_enable(dev);
++  }
++  prv_disable(dev);
++  return 0;
++}
++
++static int prv_attr_set(const struct pbl_sensor *sensor, struct pbl_sensor_chan_spec spec,
++                        enum pbl_sensor_attr attr, int32_t *val) {
++  const struct pbl_hrs3603 *dev = PBL_CONTAINER_OF(sensor, const struct pbl_hrs3603, sensor);
++  struct pbl_hrs3603_state *st = dev->state;
++
++  switch (attr) {
++    case PBL_SENSOR_ATTR_SAMPLING_FREQUENCY:
++      if (*val < 0) {
++        return -EINVAL;
++      }
++      st->req_mhz = *val;
++      *val = (*val > 0) ? (int32_t)(FS_NOMINAL * 1000.0f) : 0; /* fixed: the stock 16 Hz mode */
++      return prv_update(dev);
++    case PBL_SENSOR_ATTR_REPORT_LATENCY:
++      st->latency_us = (*val < 0) ? PBL_SENSOR_LATENCY_NONE : *val;
++      if (*val >= 0) {
++        *val = (int32_t)(FIFO_BATCH * 1000000.0f / FS_NOMINAL); /* one FIFO batch */
++      }
++      return prv_update(dev);
++    case PBL_SENSOR_ATTR_ENABLE:
++      *val = 1; /* the one channel */
++      return 0;
++    case PBL_SENSOR_ATTR_TIA_RESISTANCE:
++      *val = GAIN_OHM;
++      return 0;
++    case PBL_SENSOR_ATTR_LED_CURRENT:
++      *val = LED_UA;
++      return 0;
++    default:
++      return -ENOTSUP;
++  }
++}
++
++static int prv_attr_get(const struct pbl_sensor *sensor, struct pbl_sensor_chan_spec spec,
++                        enum pbl_sensor_attr attr, int32_t *val) {
++  struct pbl_hrs3603_state *st = PBL_CONTAINER_OF(sensor, const struct pbl_hrs3603, sensor)->state;
++
++  switch (attr) {
++    case PBL_SENSOR_ATTR_SAMPLING_FREQUENCY:
++      *val = st->enabled ? (int32_t)(st->diag.fs * 1000.0f) : 0;
++      return 0;
++    case PBL_SENSOR_ATTR_REPORT_LATENCY:
++      *val = st->latency_us;
++      return 0;
++    case PBL_SENSOR_ATTR_BATCH_MAX:
++      *val = (int32_t)FIFO_BATCH;
++      return 0;
++    case PBL_SENSOR_ATTR_ENABLE:
++      *val = 1;
++      return 0;
++    case PBL_SENSOR_ATTR_TIA_RESISTANCE:
++      *val = GAIN_OHM;
++      return 0;
++    case PBL_SENSOR_ATTR_LED_CURRENT:
++      *val = LED_UA;
++      return 0;
++    default:
++      return -ENOTSUP;
++  }
++}
++
++static int prv_attr_get_avail(const struct pbl_sensor *sensor, struct pbl_sensor_chan_spec spec,
++                              enum pbl_sensor_attr attr, struct pbl_sensor_attr_avail *avail) {
++  switch (attr) {
++    case PBL_SENSOR_ATTR_TIA_RESISTANCE:
++      *avail = (struct pbl_sensor_attr_avail){
++        .kind = PBL_SENSOR_AVAIL_LIST, .num = PBL_ARRAY_SIZE(s_gain_ohm), .vals = s_gain_ohm};
++      return 0;
++    case PBL_SENSOR_ATTR_LED_CURRENT:
++      *avail = (struct pbl_sensor_attr_avail){
++        .kind = PBL_SENSOR_AVAIL_RANGE, .num = PBL_ARRAY_SIZE(s_led_ua), .vals = s_led_ua};
++      return 0;
++    default:
++      return -ENOTSUP;
++  }
++}
++
++static int prv_read(const struct pbl_sensor *sensor, enum pbl_sensor_type type,
++                    struct pbl_sensor_frame *frame) {
++  return -ENOTSUP; /* streaming only */
++}
++
++const struct pbl_sensor_ops pbl_hrs3603_ops = {
++  .init = prv_init,
++  .read = prv_read,
++  .attr_set = prv_attr_set,
++  .attr_get = prv_attr_get,
++  .attr_get_avail = prv_attr_get_avail,
++};
++
++void hrs3603_get_diag(struct hrs3603_diag *diag) {
++  if (s_dev != NULL) {
++    *diag = s_dev->state->diag;
++  } else {
++    memset(diag, 0, sizeof(*diag));
++  }
++}
++
++void hrs3603_accel(int16_t x, int16_t y, int16_t z) {
++  static int16_t s_ref[3];
++
++  if (s_dev == NULL || (abs(x - s_ref[0]) < MOVED_MG && abs(y - s_ref[1]) < MOVED_MG &&
++                        abs(z - s_ref[2]) < MOVED_MG)) {
++    return;
++  }
++  s_ref[0] = x;
++  s_ref[1] = y;
++  s_ref[2] = z;
++
++  struct pbl_hrs3603_state *st = s_dev->state;
++
++  st->moved = true;
++  if (st->mode == HRS3603_MODE_REST && prv_rested(st)) {
++    pbl_work_submit(&pbl_sys_workq, &st->work);
++  }
++}
++
++bool hrs3603_is_on(void) {
++  return s_dev != NULL && s_dev->state->enabled && s_dev->state->mode != HRS3603_MODE_REST;
++}
++
++void hrs3603_set_result(uint8_t bpm, uint8_t confidence, uint16_t motion_mg) {
++  if (s_dev != NULL) {
++    s_dev->state->diag.bpm = bpm;
++    s_dev->state->diag.confidence = confidence;
++    s_dev->state->diag.motion_mg = motion_mg;
++  }
++}
++
++#include PBL_DT_INSTANCES(tyhx_hrs3603)
+diff --git a/drivers/sensor/ppg/hrs3603.dtmap.yaml b/drivers/sensor/ppg/hrs3603.dtmap.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb349caca8747c05ebd5c8c0083d1d8b79fca3e9
+--- /dev/null
++++ b/drivers/sensor/ppg/hrs3603.dtmap.yaml
+@@ -0,0 +1,17 @@
++# SPDX-FileCopyrightText: 2026 Kospet Rock port contributors
++# SPDX-License-Identifier: Apache-2.0
++
++compatible: tyhx,hrs3603
++config: SENSOR_PPG_HRS3603
++class: sensor
++define: PBL_HRS3603_DEFINE
++args:
++  - parent: i2c
++  - reg: 0
++  - irq: 0
++    field: irq
++    optional: true
++  - irq: 0
++    as: irq-gpio
++    field: irq_input
++    optional: true
+diff --git a/drivers/sensor/ppg/hrs3603_alg.c b/drivers/sensor/ppg/hrs3603_alg.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c669148d6eec349ec054b625823567bf5bc38d1
+--- /dev/null
++++ b/drivers/sensor/ppg/hrs3603_alg.c
+@@ -0,0 +1,557 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++/*
++ * Spectral heart-rate estimator for the HRS3603 (see hrs3603_alg.h). Structure follows the Kospet
++ * Rock stock algorithm (FUN_000375c8 in MOY-NAY5-2.0.3): per-sample spike/DC-step handling and
++ * band-pass, an 8 s window advanced every second, a PPG spectrum and an accelerometer spectrum,
++ * peaks near accelerometer peaks treated as motion, and tracking of the previous rate. Our own:
++ * Goertzel bins at 1 BPM (the stock zero-pads to 1.875 BPM), log-parabolic peak interpolation,
++ * an explicit 2nd-harmonic check, confirmation before jumping away from the tracked rate, and a
++ * confidence from spectral concentration and peak dominance (the stock forces values into
++ * plausible ranges instead, which we deliberately do not copy).
++ */
++
++#include <math.h>
++#include <string.h>
++
++#include <pbl/drivers/sensor/ppg/hrs3603_alg.h>
++#include <pbl/util/trig.h>
++
++/* No libm trig/exp/log: they cost the Rock ~2 KB of flash it does not have. */
++#define FMIN(a, b) ((a) < (b) ? (a) : (b))
++#define FMAX(a, b) ((a) > (b) ? (a) : (b))
++#define FABS(a) ((a) < 0.0f ? -(a) : (a))
++
++static float prv_cos(float rad) {
++  return (float)cos_lookup((int32_t)(rad * ((float)TRIG_MAX_ANGLE / (2.0f * 3.14159265f)) + 0.5f)) /
++         (float)TRIG_MAX_RATIO;
++}
++
++static float prv_sin(float rad) {
++  return (float)sin_lookup((int32_t)(rad * ((float)TRIG_MAX_ANGLE / (2.0f * 3.14159265f)) + 0.5f)) /
++         (float)TRIG_MAX_RATIO;
++}
++
++#define PI_F 3.14159265f
++#define BAND_LO_HZ 0.6f      /* 36 BPM */
++#define BAND_HI_HZ 3.6f      /* 216 BPM */
++#define WIN_S 8.0f           /* window, as the stock (128 samples at 16 Hz) */
++#define FIRST_S 6.0f         /* first estimate once this much is buffered */
++#define PPG_MAX 600000       /* stock: FIFO samples above are invalid */
++#define STEP_MIN 10000       /* stock: a jump this large between samples is a DC step */
++#define MOTION_MG 25.0f      /* band-limited RMS above which motion peaks are looked for */
++#define TRACK_HOLD 8.0f      /* BPM around the tracked rate with full weight */
++#define JUMP_BPM 15.0f       /* farther than this from the track needs confirmation */
++#define JUMP_CONFIRM 3U      /* consecutive updates */
++#define CONF_MIN 30U         /* below: the estimate does not move the track */
++#define LOST_MAX 10U         /* low-confidence updates before the output is withdrawn */
++#define NLMS_MU 0.02f        /* motion canceller step size at 16 Hz */
++#define NLMS_MG 20.0f        /* it adapts above this band-limited acceleration */
++
++static float s_hann[HRS_ALG_MAX_WIN];
++static uint16_t s_hann_n;
++static float s_p[HRS_ALG_NBINS], s_a[HRS_ALG_NBINS];
++
++static void prv_bq_design(HrsBiquad *q, bool high, float f0, float fs) {
++  const float w = 2.0f * PI_F * f0 / fs, c = prv_cos(w), alpha = prv_sin(w) / (2.0f * 0.70710678f);
++  const float a0 = 1.0f + alpha;
++  const float k = high ? (1.0f + c) / 2.0f : (1.0f - c) / 2.0f;
++
++  q->b0 = k / a0;
++  q->b1 = (high ? -2.0f * k : 2.0f * k) / a0;
++  q->b2 = k / a0;
++  q->a1 = -2.0f * c / a0;
++  q->a2 = (1.0f - alpha) / a0;
++  q->x1 = q->x2 = q->y1 = q->y2 = 0.0f;
++}
++
++static float prv_bq(HrsBiquad *q, float x) {
++  const float y = q->b0 * x + q->b1 * q->x1 + q->b2 * q->x2 - q->a1 * q->y1 - q->a2 * q->y2;
++
++  q->x2 = q->x1;
++  q->x1 = x;
++  q->y2 = q->y1;
++  q->y1 = y;
++  return y;
++}
++
++/* Start a high-pass at a steady input of @p x (no start-up step). */
++static void prv_bq_prime(HrsBiquad *q, float x) {
++  q->x1 = q->x2 = x;
++}
++
++static void prv_filters(HrsAlg *a) {
++  prv_bq_design(&a->hp, true, BAND_LO_HZ, a->fs);
++  prv_bq_design(&a->lp, false, BAND_HI_HZ, a->fs);
++  for (int i = 0; i < 3; i++) {
++    prv_bq_design(&a->ahp[i], true, BAND_LO_HZ, a->fs);
++    prv_bq_design(&a->alp[i], false, BAND_HI_HZ, a->fs);
++  }
++}
++
++void hrs_alg_init(HrsAlg *a, float fs) {
++  memset(a, 0, sizeof(*a));
++  a->fs = fs;
++  a->win = (uint16_t)FMIN(WIN_S * fs + 0.5f, (float)HRS_ALG_MAX_WIN);
++  a->hop = (uint16_t)(fs + 0.5f);
++  prv_filters(a);
++}
++
++void hrs_alg_set_fs(HrsAlg *a, float fs) {
++  /* Only the mapping of bins to BPM depends on it at 1-2 %; refilter on larger changes. */
++  if (FABS(fs - a->fs) > 0.02f * a->fs) {
++    const float track = a->track, out = a->out;
++
++    hrs_alg_init(a, fs);
++    a->track = track;
++    a->out = out;
++  } else {
++    a->fs = fs;
++  }
++}
++
++void hrs_alg_dc_changed(HrsAlg *a) {
++  a->dc_pending = true;
++}
++
++/* Goertzel power of the windowed ring (float or int16) at @p w rad/sample. */
++static float prv_goertzel_f(const float *r, uint16_t start, uint16_t n, uint16_t win, float w) {
++  const float c = 2.0f * prv_cos(w);
++  float s1 = 0.0f, s2 = 0.0f;
++  uint16_t idx = start;
++
++  for (uint16_t i = 0; i < n; i++) {
++    const float s = r[idx] * s_hann[i] + c * s1 - s2;
++    s2 = s1;
++    s1 = s;
++    if (++idx == win) {
++      idx = 0;
++    }
++  }
++  return s1 * s1 + s2 * s2 - c * s1 * s2;
++}
++
++static float prv_goertzel_i(const int16_t *r, uint16_t start, uint16_t n, uint16_t win, float w) {
++  const float c = 2.0f * prv_cos(w);
++  float s1 = 0.0f, s2 = 0.0f;
++  uint16_t idx = start;
++
++  for (uint16_t i = 0; i < n; i++) {
++    const float s = (float)r[idx] * s_hann[i] + c * s1 - s2;
++    s2 = s1;
++    s1 = s;
++    if (++idx == win) {
++      idx = 0;
++    }
++  }
++  return s1 * s1 + s2 * s2 - c * s1 * s2;
++}
++
++/* Sub-bin BPM of the peak at bin @p k (parabola through the magnitudes). */
++static float prv_interp(const float *p, int k) {
++  if (k <= 0 || k >= HRS_ALG_NBINS - 1) {
++    return (float)(HRS_ALG_MIN_BPM + k);
++  }
++  const float l = sqrtf(p[k - 1]), c = sqrtf(p[k]), r = sqrtf(p[k + 1]);
++  const float den = l - 2.0f * c + r;
++  float d = (den < 0.0f) ? 0.5f * (l - r) / den : 0.0f;
++
++  d = FMAX(-0.5f, FMIN(0.5f, d));
++  return (float)(HRS_ALG_MIN_BPM + k) + d;
++}
++
++static int prv_bin(float bpm) {
++  const int k = (int)(bpm + 0.5f) - HRS_ALG_MIN_BPM;
++
++  return (k < 0) ? 0 : (k >= HRS_ALG_NBINS ? HRS_ALG_NBINS - 1 : k);
++}
++
++/* Largest value of @p p within +-@p r bins of @p bpm (0 outside the band). */
++static float prv_near(const float *p, float bpm, int r) {
++  if (bpm < HRS_ALG_MIN_BPM - r || bpm > HRS_ALG_MAX_BPM + r) {
++    return 0.0f;
++  }
++  const int k = prv_bin(bpm);
++  float m = 0.0f;
++
++  for (int i = k - r; i <= k + r; i++) {
++    if (i >= 0 && i < HRS_ALG_NBINS) {
++      m = FMAX(m, p[i]);
++    }
++  }
++  return m;
++}
++
++static float prv_energy(const float *p, float bpm, int r) {
++  float e = 0.0f;
++
++  if (bpm < HRS_ALG_MIN_BPM - r || bpm > HRS_ALG_MAX_BPM + r) {
++    return 0.0f;
++  }
++  for (int i = prv_bin(bpm) - r; i <= prv_bin(bpm) + r; i++) {
++    if (i >= 0 && i < HRS_ALG_NBINS) {
++      e += p[i];
++    }
++  }
++  return e;
++}
++
++#define MAX_PEAKS 8
++
++static bool prv_estimate(HrsAlg *a, HrsAlgOut *out) {
++  const uint16_t n = (a->filled < a->win) ? a->filled : a->win;
++  const uint16_t start = (uint16_t)((a->head + a->win - n) % a->win);
++  float pmax = 0.0f, amax = 0.0f, ptot = 0.0f, mot = 0.0f;
++
++  if (s_hann_n != n) {
++    for (uint16_t i = 0; i < n; i++) {
++      s_hann[i] = 0.5f - 0.5f * prv_cos(2.0f * PI_F * (float)i / (float)(n - 1));
++    }
++    s_hann_n = n;
++  }
++
++  /* motion: band-limited acceleration RMS over the window */
++  if (a->acc_seen) {
++    for (uint16_t i = 0, idx = start; i < n; i++, idx = (uint16_t)((idx + 1) % a->win)) {
++      for (int ax = 0; ax < 3; ax++) {
++        mot += (float)a->acc[ax][idx] * (float)a->acc[ax][idx];
++      }
++    }
++    mot = sqrtf(mot / (float)n);
++  }
++  const bool motion = a->acc_seen && mot > MOTION_MG;
++
++  for (int k = 0; k < HRS_ALG_NBINS; k++) {
++    const float w = 2.0f * PI_F * ((float)(HRS_ALG_MIN_BPM + k) / 60.0f) / a->fs;
++
++    s_p[k] = prv_goertzel_f(a->ppg, start, n, a->win, w);
++    s_a[k] = 0.0f;
++    if (motion) {
++      for (int ax = 0; ax < 3; ax++) {
++        s_a[k] += prv_goertzel_i(a->acc[ax], start, n, a->win, w);
++      }
++      amax = FMAX(amax, s_a[k]);
++    }
++    pmax = FMAX(pmax, s_p[k]);
++    ptot += s_p[k];
++  }
++  if (pmax <= 0.0f) {
++    return false;
++  }
++
++  /* candidate peaks */
++  float pk_bpm[MAX_PEAKS], pk_pow[MAX_PEAKS], pk_score[MAX_PEAKS], pk_mot[MAX_PEAKS];
++  int np = 0;
++
++  for (int k = 1; k < HRS_ALG_NBINS - 1; k++) {
++    if (s_p[k] >= s_p[k - 1] && s_p[k] > s_p[k + 1] && s_p[k] >= 0.1f * pmax) {
++      int slot = np;
++
++      if (np == MAX_PEAKS) { /* keep the strongest */
++        slot = 0;
++        for (int i = 1; i < np; i++) {
++          if (pk_pow[i] < pk_pow[slot]) {
++            slot = i;
++          }
++        }
++        if (pk_pow[slot] >= s_p[k]) {
++          continue;
++        }
++      } else {
++        np++;
++      }
++      pk_bpm[slot] = prv_interp(s_p, k);
++      pk_pow[slot] = s_p[k] / pmax;
++    }
++  }
++  if (np == 0) {
++    return false;
++  }
++
++  /* motion: a PPG peak where the accelerometer also has one (cadence, or the PPG's 2nd harmonic
++   * of half the cadence) is likely motion, unless it is where the rate already is */
++  out->motion_masked = false;
++  for (int i = 0; i < np; i++) {
++    float m = 0.0f;
++
++    if (motion && amax > 0.0f) {
++      m = FMAX(prv_near(s_a, pk_bpm[i], 3), 0.7f * prv_near(s_a, pk_bpm[i] / 2.0f, 3)) / amax;
++      m = FMIN(m, 1.0f);
++      /* the rate may sit at the cadence (running): keep a tracked rate unless the match is
++       * near-total */
++      if (a->track > 0.0f && FABS(pk_bpm[i] - a->track) <= 6.0f && m < 0.8f) {
++        m *= 0.5f;
++      }
++    }
++    if (m > 0.3f) {
++      out->motion_masked = true;
++    }
++    pk_mot[i] = m;
++    pk_score[i] = pk_pow[i] * (1.0f - 0.85f * m);
++  }
++
++  /* strongest after motion rejection, and the choice with tracking */
++  int g = 0, sel = 0;
++  float best = -1.0f;
++
++  for (int i = 1; i < np; i++) {
++    if (pk_score[i] > pk_score[g]) {
++      g = i;
++    }
++  }
++  for (int i = 0; i < np; i++) {
++    float s = pk_score[i];
++
++    if (a->track > 0.0f) {
++      const float d = FMAX(0.0f, FABS(pk_bpm[i] - a->track) - TRACK_HOLD);
++
++      s *= FMAX(0.25f, 1.0f / (1.0f + (d / 15.0f) * (d / 15.0f)));
++    }
++    if (s > best) {
++      best = s;
++      sel = i;
++    }
++  }
++
++  /* leave the track only for a strong peak that holds for several updates */
++  if (a->track > 0.0f && FABS(pk_bpm[g] - a->track) > JUMP_BPM && pk_score[g] >= 0.7f) {
++    if (a->cand > 0.0f && FABS(pk_bpm[g] - a->cand) <= 6.0f) {
++      a->cand_n++;
++    } else {
++      a->cand_n = 1;
++    }
++    a->cand = pk_bpm[g];
++    if (a->cand_n >= JUMP_CONFIRM) {
++      sel = g;
++      a->cand_n = 0;
++    }
++  } else {
++    a->cand_n = 0;
++  }
++
++  /* Harmonics: a real rate has no energy below itself, so a substantial peak at 1/3 (with the
++   * 2nd harmonic present too) or 1/2 of the chosen one means the chosen one is a harmonic
++   * (narrow pulses at low rates, strong dicrotic notch). Motion peaks do not count. */
++  float bpm = pk_bpm[sel];
++
++  out->harmonic_fix = false;
++  if (!(a->track > 0.0f && FABS(bpm - a->track) <= TRACK_HOLD)) {
++    for (int k = 3; k >= 2 && !out->harmonic_fix; k--) {
++      for (int i = 0; i < np; i++) {
++        if (i == sel || pk_bpm[i] < HRS_ALG_MIN_BPM || pk_mot[i] >= 0.3f ||
++            FABS((float)k * pk_bpm[i] - bpm) > 2.5f * (float)k ||
++            pk_score[i] < 0.25f * pk_score[sel]) {
++          continue;
++        }
++        if (k == 3 && prv_near(s_p, 2.0f * pk_bpm[i], 3) < 0.25f * pmax) {
++          continue; /* a 1/3 peak alone is not a fundamental */
++        }
++        bpm = pk_bpm[i];
++        sel = i;
++        out->harmonic_fix = true;
++        break;
++      }
++    }
++  }
++
++  /* confidence: how much of the band's power sits at the rate and its harmonic, and how far
++   * the chosen peak stands above the next unrelated one */
++  const float sig =
++      prv_energy(s_p, bpm, 8) + prv_energy(s_p, 2.0f * bpm, 8) + prv_energy(s_p, 3.0f * bpm, 8);
++  const float conc = FMIN(1.0f, sig / ptot);
++  float second = 0.0f;
++
++  for (int i = 0; i < np; i++) {
++    const float b = pk_bpm[i];
++
++    if (FABS(b - bpm) > 10.0f && FABS(b - 2.0f * bpm) > 10.0f && FABS(2.0f * b - bpm) > 10.0f) {
++      second = FMAX(second, pk_score[i]);
++    }
++  }
++  const float dom = (pk_score[sel] > 0.0f) ? FMAX(0.0f, 1.0f - second / pk_score[sel]) : 0.0f;
++  float conf = 100.0f * FMAX(0.0f, FMIN(1.0f, (conc - 0.25f) / 0.5f)) * (0.5f + 0.5f * dom);
++
++  /* a rate that coincides with motion cannot be told from it */
++  conf *= 1.0f - pk_mot[sel];
++
++  out->bpm_raw = bpm;
++  out->motion_mg = mot;
++  out->concentration = conc;
++  out->confidence = (uint8_t)FMIN(100.0f, conf + 0.5f);
++
++  if (out->confidence >= CONF_MIN) {
++    a->track = (a->track > 0.0f) ? 0.5f * a->track + 0.5f * bpm : bpm;
++    /* light output smoothing (about 2 s), no rate limits: a wrong value is not hidden */
++    a->out = (a->out > 0.0f) ? a->out + 0.6f * (bpm - a->out) : bpm;
++    a->lost = 0;
++  } else if (++a->lost >= LOST_MAX) {
++    a->track = 0.0f;
++    a->out = 0.0f;
++  }
++  out->bpm = (uint8_t)(a->out + 0.5f);
++  return true;
++}
++
++bool hrs_alg_push(HrsAlg *a, int32_t ppg, const int16_t *acc, HrsAlgOut *out) {
++  int32_t x;
++
++  if (ppg <= 0 || ppg > PPG_MAX) {
++    if (a->nsamples == 0U) {
++      return false;
++    }
++    x = a->prev; /* hold: keeps the window evenly spaced */
++    a->invalid_run++;
++  } else {
++    x = ppg;
++    a->invalid_run = 0;
++  }
++
++  if (a->nsamples == 0U) {
++    a->offset = 0;
++    prv_bq_prime(&a->hp, (float)x);
++    for (int i = 0; acc != NULL && i < 3; i++) {
++      prv_bq_prime(&a->ahp[i], (float)acc[i]); /* gravity is not motion */
++    }
++  } else if (a->dc_pending || x - a->prev > STEP_MIN || a->prev - x > STEP_MIN) {
++    /* DC step (the driver moved register 0x06, or contact shifted): continue from where the
++     * signal was, as the stock firmware does for jumps over 10000 */
++    a->offset += x - a->prev;
++  }
++  a->dc_pending = false;
++  a->prev = x;
++  a->nsamples++;
++
++  const float v = prv_bq(&a->lp, prv_bq(&a->hp, (float)(x - a->offset)));
++  float f[3] = {0.0f, 0.0f, 0.0f}, apow = 0.0f;
++
++  for (int i = 0; i < 3; i++) {
++    if (acc != NULL) {
++      f[i] = prv_bq(&a->alp[i], prv_bq(&a->ahp[i], (float)acc[i]));
++      a->acc_seen = true;
++    }
++    a->acc[i][a->head] = (int16_t)FMAX(-32767.0f, FMIN(32767.0f, f[i]));
++    apow += f[i] * f[i];
++  }
++  a->acc_pow += 0.05f * (apow - a->acc_pow);
++
++  /* Motion canceller: the part of the PPG that follows the accelerometer (arm swing, step
++   * impacts) is predicted from the last taps of each axis and subtracted (NLMS). It adapts only
++   * while the arm moves; at rest the weights fade, so it cannot inject accelerometer noise. */
++  float yhat = 0.0f, norm = 1.0f;
++
++  for (int i = 0; i < 3; i++) {
++    memmove(&a->u[i][1], &a->u[i][0], (HRS_ALG_NLMS_TAPS - 1) * sizeof(float));
++    a->u[i][0] = f[i] / 100.0f;
++    for (int k = 0; k < HRS_ALG_NLMS_TAPS; k++) {
++      yhat += a->w[i][k] * a->u[i][k];
++      norm += a->u[i][k] * a->u[i][k];
++    }
++  }
++  const float e = v - yhat;
++  const bool moving = a->acc_pow > NLMS_MG * NLMS_MG;
++  const float mu = NLMS_MU * 16.0f / a->fs; /* same adaptation per second at any rate */
++
++  for (int i = 0; i < 3; i++) {
++    for (int k = 0; k < HRS_ALG_NLMS_TAPS; k++) {
++      a->w[i][k] = moving ? a->w[i][k] + mu * e * a->u[i][k] / norm : 0.98f * a->w[i][k];
++    }
++  }
++  a->ppg[a->head] = moving ? e : v - yhat;
++  a->head = (uint16_t)((a->head + 1) % a->win);
++  if (a->filled < a->win) {
++    a->filled++;
++  }
++
++  /* skip the filters' start-up, then one estimate per hop */
++  if (a->nsamples < (uint32_t)(FIRST_S * a->fs) || ++a->since < a->hop) {
++    return false;
++  }
++  a->since = 0;
++  memset(out, 0, sizeof(*out));
++  return prv_estimate(a, out);
++}
++
++#ifdef CONFIG_HRM_BACKEND_HRS3603
++/*
++ * HRM backend: the estimator on the HRS3603 front end's green channel, with the acceleration the
++ * HRM service pairs with each frame. Contact, the DC loop and the measured sample rate come from
++ * the driver's state, as when the estimator ran inside the driver.
++ */
++#include <pbl/drivers/sensor/ppg/hrs3603.h>
++#include <pebble/services/hrm/hrm_ppg.h>
++
++#define OFF_FRAMES 32U
++
++static struct {
++  HrsAlg alg;
++  bool running;
++  bool worn;
++  float fs;
++  uint32_t dc_changes;
++  uint32_t frames;
++} s_be;
++
++static int prv_be_start(const struct hrm_ppg_session *session) {
++  struct hrs3603_diag d;
++
++  (void)session; /* the front end samples at its own 16 Hz, whatever the session asks */
++  hrs3603_get_diag(&d);
++  memset(&s_be, 0, sizeof(s_be));
++  s_be.fs = (d.fs > 0.0f) ? d.fs : 16.0f;
++  s_be.dc_changes = d.dc_changes;
++  hrs_alg_init(&s_be.alg, s_be.fs);
++  s_be.running = true;
++  return 0;
++}
++
++static void prv_be_stop(void) {
++  s_be.running = false;
++}
++
++static void prv_be_process(const struct hrm_ppg_frame *frame) {
++  struct hrs3603_diag d;
++  HrsAlgOut out;
++
++  if (!s_be.running) {
++    return;
++  }
++  hrs3603_get_diag(&d);
++  if (d.dc_changes != s_be.dc_changes) {
++    s_be.dc_changes = d.dc_changes;
++    hrs_alg_dc_changed(&s_be.alg);
++  }
++  if (d.fs != s_be.fs && d.fs > 0.0f) {
++    s_be.fs = d.fs;
++    hrs_alg_set_fs(&s_be.alg, d.fs);
++  }
++  if (d.worn && !s_be.worn) {
++    hrs_alg_init(&s_be.alg, s_be.fs); /* a fresh estimate once worn */
++  } else if (!d.worn && s_be.worn) {
++    s_be.frames = OFF_FRAMES - 1U; /* taken off: the driver waited for two batches already */
++  }
++  s_be.worn = d.worn;
++
++  const bool have_acc = frame->accel_mg[0] != 0 || frame->accel_mg[1] != 0 ||
++                        frame->accel_mg[2] != 0;
++
++  if (hrs_alg_push(&s_be.alg, frame->value[0], have_acc ? frame->accel_mg : NULL, &out) &&
++      s_be.worn) {
++    hrm_ppg_report_wear(true);
++    hrm_ppg_report_bpm(out.bpm, out.confidence);
++    hrs3603_set_result(out.bpm, out.confidence,
++                       (uint16_t)(out.motion_mg < 65535.0f ? out.motion_mg : 65535.0f));
++  } else if (!s_be.worn && ++s_be.frames >= OFF_FRAMES && (s_be.frames % 16U) == 0U) {
++    /* off the wrist: say so about once a second, once the driver had its two batches. The wear
++     * gate needs three of these before the driver's rest, 5 s without contact. */
++    hrm_ppg_report_wear(false);
++    hrm_ppg_report_bpm(0U, 0U);
++  }
++}
++
++const struct hrm_ppg_backend HRM_PPG_BACKEND = {
++  .start = prv_be_start,
++  .stop = prv_be_stop,
++  .process = prv_be_process,
++};
++#endif
+diff --git a/drivers/spi/nrf5.c b/drivers/spi/nrf5.c
+index 75ca5c14baa81e7ce65ab6d9425ff9143f90532a..4df09f67932130847cf4bd4ee96174114710367b 100644
+--- a/drivers/spi/nrf5.c
++++ b/drivers/spi/nrf5.c
+@@ -4,11 +4,13 @@
+ #include <errno.h>
+ 
+ #include <pbl/devicetree.h>
++#include <pbl/drivers/gpio/nrf5.h>
+ #include <pbl/drivers/spi/nrf5.h>
+ #include <pbl/kernel/irq.h>
+ #include <pbl/kernel/mmio.h>
+ #include <pbl/util/misc.h>
+ 
++#include <hardware/nrf52_gpio.h>
+ #include <hardware/nrf52_spim.h>
+ 
+ // EasyDMA only reaches data RAM
+@@ -115,10 +117,31 @@ static int prv_configure(const struct pbl_spi_bus *bus, const struct pbl_spi_dev
+   return 0;
+ }
+ 
++// Above 8 MHz Nordic recommends high drive on SCK and MOSI. With standard drive a Kospet Rock
++// ST7789 stayed blank at 32 MHz on SPIM3, and worked with H0H1 (Espruino Rock port, hardware
++// 2026-11-15: 69 ms per full frame at 32 MHz vs ~134 ms at 8 MHz).
++static void prv_high_drive(const struct pbl_gpio *gpio) {
++  if (gpio->port == nullptr) {
++    return;
++  }
++  uintptr_t reg = PBL_CONTAINER_OF(gpio->port, const struct pbl_gpio_nrf5, port)->base +
++                  NRF52_GPIO_PIN_CNF_OFFSET(gpio->pin);
++
++  pbl_writel((pbl_readl(reg) & ~GPIO_PIN_CNF_DRIVE_MASK) |
++                 PBL_FIELD_PREP(GPIO_PIN_CNF_DRIVE_MASK, 3U /* H0H1 */),
++             reg);
++}
++
+ // Called before the chip select is asserted; SCK is driven at CPOL before the SPIM takes it
+ static void prv_enable(const struct pbl_spi_bus *bus) {
++  const struct pbl_spi_nrf5 *spi = prv_spi(bus);
++
+   prv_pins_set(bus, true);
+-  prv_putreg(prv_spi(bus), NRF52_SPIM_ENABLE_OFFSET, SPIM_ENABLE_ENABLED);
++  if (bus->state->dev->max_hz > 8000000U) {
++    prv_high_drive(&spi->sck);
++    prv_high_drive(&spi->mosi);
++  }
++  prv_putreg(spi, NRF52_SPIM_ENABLE_OFFSET, SPIM_ENABLE_ENABLED);
+ }
+ 
+ static void prv_disable(const struct pbl_spi_bus *bus) {
+@@ -132,8 +155,10 @@ static void prv_disable(const struct pbl_spi_bus *bus) {
+   prv_event_clear(spi, NRF52_SPIM_EVENTS_END_OFFSET);
+   pbl_irq_clear_pending(spi->irq);
+ 
++#ifndef CONFIG_BOARD_ROCK
+   // Called once the chip select is released
+   prv_pins_set(bus, false);
++#endif // the Rock has no pulls on the panel's SCK and MOSI: keep them driven, not floating
+ }
+ 
+ static int prv_start(const struct pbl_spi_bus *bus, const struct pbl_spi_xfer *xfer) {
+diff --git a/drivers/watchdog/Kconfig b/drivers/watchdog/Kconfig
+index 327c9abca0191c0e289dd7d1caa06380b5192949..6b14ed96e5a040a1fe003eb98bdb85f6f46320f6 100644
+--- a/drivers/watchdog/Kconfig
++++ b/drivers/watchdog/Kconfig
+@@ -8,6 +8,14 @@ menuconfig WATCHDOG
+ 
+ if WATCHDOG
+ 
++config WATCHDOG_NRF5_DFU_ESCAPE_PIN
++    int "nRF5: button pin (P0 0-31, P1 32-47) that forces DFU mode when held; -1 for none"
++    default -1
++    help
++      While the active-high button is held, the nRF5 watchdog is not fed and GPREGRET asks the
++      Nordic DFU bootloader for DFU mode: holding it for the watchdog timeout ends in the
++      bootloader whatever state the firmware is in.
++
+ config WATCHDOG_TIMEOUT_MS
+     int "Timeout in milliseconds"
+     default 8000 if WATCHDOG_NRF5 || WATCHDOG_RP2350
+diff --git a/drivers/watchdog/nrf5.c b/drivers/watchdog/nrf5.c
+index ba993ce4e7335fa7c5418b5efec6e4ad7ff38786..c8b70ae3ddb9308c10425ec32cb56b1a65e2369d 100644
+--- a/drivers/watchdog/nrf5.c
++++ b/drivers/watchdog/nrf5.c
+@@ -1,6 +1,7 @@
+ /* SPDX-FileCopyrightText: 2025 Core Devices LLC */
+ /* SPDX-License-Identifier: Apache-2.0 */
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ 
+ #include <pbl/devicetree.h>
+@@ -39,7 +40,30 @@ static int prv_init(const struct pbl_watchdog *wdt) {
+   return 0;
+ }
+ 
++#if CONFIG_WATCHDOG_NRF5_DFU_ESCAPE_PIN >= 0
++#define ESCAPE_PORT_IN (0x50000510U + 0x300U * (CONFIG_WATCHDOG_NRF5_DFU_ESCAPE_PIN / 32))
++#define ESCAPE_BIT     (1U << (CONFIG_WATCHDOG_NRF5_DFU_ESCAPE_PIN % 32))
++#define GPREGRET       0x4000051CU
++
++static bool s_escape_armed;
++#endif
++
+ static int prv_feed(const struct pbl_watchdog *wdt) {
++#if CONFIG_WATCHDOG_NRF5_DFU_ESCAPE_PIN >= 0
++  /* Escape for boards without a reset button or debug port: while the (active-high) escape button
++   * is held, starve the watchdog and ask the Nordic DFU bootloader for DFU mode (GPREGRET bit 0).
++   * Every feed comes through here, so this works however stuck the system is; if nothing feeds
++   * at all, the watchdog resets anyway. */
++  if ((pbl_readl(ESCAPE_PORT_IN) & ESCAPE_BIT) != 0U) {
++    pbl_writel(0x01U, GPREGRET);
++    s_escape_armed = true;
++    return 0;
++  }
++  if (s_escape_armed) {
++    pbl_writel(0x00U, GPREGRET);
++    s_escape_armed = false;
++  }
++#endif
+   pbl_writel(WDT_RR_RELOAD, prv_nrf5(wdt)->base + NRF52_WDT_RR_OFFSET(0));
+ 
+   return 0;
+diff --git a/include/pbl/drivers/display/sitronix_st7789.h b/include/pbl/drivers/display/sitronix_st7789.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..227b03711dfea7a849008226eaa5d922b647c3e8
+--- /dev/null
++++ b/include/pbl/drivers/display/sitronix_st7789.h
+@@ -0,0 +1,134 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include <pbl/drivers/display/driver.h>
++#include <pbl/drivers/gpio.h>
++#include <pbl/drivers/spi.h>
++#include <pbl/kernel/sem.h>
++#include <pbl/kernel/timer.h>
++#include <pbl/kernel/work.h>
++
++/**
++ * @defgroup drivers_display_sitronix_st7789 Sitronix ST7789
++ * @ingroup drivers_display
++ * @brief @ref drivers_display driver for an ST7789 RGB444 SPI panel showing a scaled platform
++ *        framebuffer.
++ *
++ * Built for the Kospet Rock's 240x280 panel (controller rows offset by 24). The platform
++ * framebuffer is scaled to the panel width and centred vertically: Flint's 144x168
++ * @ref PBL_DISPLAY_FORMAT_MONO by exactly 5/3 to 240x280, Emery's 200x228
++ * @ref PBL_DISPLAY_FORMAT_XRGB2222 by 6/5 to 240x273. A data/command GPIO selects command bytes.
++ * Updates are synchronous.
++ * @{
++ */
++
++/** @brief Framebuffer width, in pixels. */
++#define SITRONIX_ST7789_FB_WIDTH CONFIG_PLATFORM_DISPLAY_WIDTH
++/** @brief Framebuffer height, in pixels. */
++#define SITRONIX_ST7789_FB_HEIGHT CONFIG_PLATFORM_DISPLAY_HEIGHT
++/** @brief Framebuffer format. */
++#ifdef CONFIG_PLATFORM_COLOR
++#define SITRONIX_ST7789_FB_FORMAT PBL_DISPLAY_FORMAT_XRGB2222
++#else
++#define SITRONIX_ST7789_FB_FORMAT PBL_DISPLAY_FORMAT_MONO
++#endif
++/** @brief Panel width, in pixels. */
++#define SITRONIX_ST7789_PANEL_WIDTH 240
++/** @brief Panel height, in pixels. */
++#define SITRONIX_ST7789_PANEL_HEIGHT 280
++/** @brief Panel rows sent per SPI transfer. */
++#define SITRONIX_ST7789_BATCH_ROWS 6
++
++/** @cond INTERNAL_HIDDEN */
++/* A redraw after updates stop: bilinear scaling, or the sharp 3/2 rule (it shimmers in motion). */
++#if defined(CONFIG_DISPLAY_SITRONIX_ST7789_SMOOTH)
++#define SITRONIX_ST7789_SETTLE 1
++#endif
++struct pbl_display_sitronix_st7789_state {
++  /* Two RGB444 batches (3 bytes per 2 pixels): one converts while the other is on the wire. */
++  uint8_t buf[2][SITRONIX_ST7789_PANEL_WIDTH * 3U / 2U * SITRONIX_ST7789_BATCH_ROWS];
++  struct pbl_spi_xfer xfer;
++  struct pbl_sem done;
++  int xfer_ret;
++  /* Framebuffer column of each panel column. */
++  uint8_t xmap[SITRONIX_ST7789_PANEL_WIDTH];
++#ifdef SITRONIX_ST7789_SETTLE
++  /* Updates go out fast (for animation); once they stop for a moment, the last frame is redrawn
++   * with the expensive or motion-unstable scaling from settle_buf. */
++  const struct pbl_display *disp;
++  struct pbl_display_buffer settle_buf;
++  struct pbl_timer settle_timer;
++  struct pbl_work settle_work;
++#endif
++#ifdef CONFIG_DISPLAY_SITRONIX_ST7789_SMOOTH
++  /* Weight of the next framebuffer column, /256. */
++  uint8_t xw[SITRONIX_ST7789_PANEL_WIDTH];
++  /* Two horizontally filtered framebuffer rows, R G B per panel column in 0..192, and which rows
++   * they hold (0xFFFF: none). */
++  uint8_t hrow[2][SITRONIX_ST7789_PANEL_WIDTH * 3U];
++  uint16_t hrow_y[2];
++#endif
++  bool rotated;
++};
++/** @endcond */
++
++/** @brief Sitronix ST7789 display. */
++struct pbl_display_sitronix_st7789 {
++  /** Display. */
++  struct pbl_display disp;
++  /** Driver runtime state. */
++  struct pbl_display_sitronix_st7789_state *state;
++  /** SPI device. */
++  struct pbl_spi_dev spi;
++  /** Data/command select output, active for data. */
++  struct pbl_gpio dc;
++  /** Reset output, active low on the panel. */
++  struct pbl_gpio reset;
++  /** First controller row of the panel. */
++  uint16_t y_offset;
++};
++
++/** @cond INTERNAL_HIDDEN */
++extern const struct pbl_display_ops pbl_display_sitronix_st7789_ops;
++/** @endcond */
++
++/**
++ * @brief Define a Sitronix ST7789 display.
++ *
++ * @param sym Symbol of the display.
++ * @param _name Name.
++ * @param _bus SPI bus.
++ * @param _cs Chip select number.
++ * @param _max_hz Clock frequency, in Hz.
++ * @param _mode SPI mode flags, @c PBL_SPI_*.
++ * @param _dc Data/command output, from PBL_GPIO().
++ * @param _reset Reset output, from PBL_GPIO().
++ * @param _y_offset First controller row of the panel.
++ * @param _rotation Panel rotation, 0 or 180 degrees.
++ */
++#define PBL_DISPLAY_SITRONIX_ST7789_DEFINE(sym, _name, _bus, _cs, _max_hz, _mode, _dc, _reset,   \
++                                           _y_offset, _rotation)                                 \
++  static_assert((_rotation) == 0 || (_rotation) == 180, "rotation of 0 or 180 degrees");         \
++  PBL_DISPLAY_STATE_DEFINE(sym);                                                                 \
++  static struct pbl_display_sitronix_st7789_state sym##_st7789_state;                            \
++  PBL_DEVICE_INSTANCE(sym, struct pbl_display_sitronix_st7789, struct pbl_display, disp) = {       \
++    .disp = PBL_DISPLAY_INIT(sym, _name, &(_bus)->dev, &pbl_display_sitronix_st7789_ops,         \
++                             SITRONIX_ST7789_FB_WIDTH, SITRONIX_ST7789_FB_HEIGHT,                \
++                             SITRONIX_ST7789_FB_FORMAT, (_rotation) == 180),                       \
++    .state = &sym##_st7789_state, .spi = PBL_SPI_DEV(_bus, _cs, _max_hz, _mode), .dc = _dc,      \
++    .reset = _reset, .y_offset = (_y_offset),                                                    \
++  }
++
++/** @brief Last and worst (since the previous call) update time, in ms. */
++void sitronix_st7789_stats(uint16_t *last_ms, uint16_t *max_ms);
++
++/** @brief Scale the next update with the sharp 3/2 rule (HALFSTEP_SETTLE: the compositor's redraw
++ * once updates stop; every other update is averaged, which does not shimmer in motion). */
++void sitronix_st7789_sharp_next(void);
++
++/** @} */
+diff --git a/include/pbl/drivers/haptics/gpio.h b/include/pbl/drivers/haptics/gpio.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..00733791b9a10670899768c85ed5bcb80e751437
+--- /dev/null
++++ b/include/pbl/drivers/haptics/gpio.h
+@@ -0,0 +1,49 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include <pbl/drivers/gpio.h>
++#include <pbl/drivers/haptics.h>
++
++/**
++ * @defgroup drivers_haptics_gpio GPIO vibration motor
++ * @ingroup drivers_haptics
++ * @brief @ref drivers_haptics driver for an eccentric-mass motor switched by a GPIO, on or off (any
++ *        strength above zero runs it at full speed; no PWM).
++ * @{
++ */
++
++/** @brief GPIO vibration motor. */
++struct pbl_haptics_gpio {
++  /** Haptic actuator. */
++  struct pbl_haptics haptics;
++  /** Motor switch, active when running. */
++  struct pbl_gpio enable;
++  /** Optional supply switch, kept active, or PBL_GPIO_NONE. */
++  struct pbl_gpio power;
++};
++
++/** @cond INTERNAL_HIDDEN */
++extern const struct pbl_haptics_ops pbl_haptics_gpio_ops;
++/** @endcond */
++
++/**
++ * @brief Define a GPIO vibration motor.
++ *
++ * @param sym Symbol of the motor.
++ * @param _name Name.
++ * @param _enable Motor switch, from PBL_GPIO().
++ * @param _power Supply switch, from PBL_GPIO(), or PBL_GPIO_NONE.
++ */
++#define PBL_HAPTICS_GPIO_DEFINE(sym, _name, _enable, _power)                                  \
++  PBL_HAPTICS_STATE_DEFINE(sym);                                                              \
++  PBL_DEVICE_INSTANCE(sym, struct pbl_haptics_gpio, struct pbl_haptics, haptics) = {          \
++    .haptics = PBL_HAPTICS_INIT(sym, _name, nullptr, &pbl_haptics_gpio_ops,                   \
++                                .actuator = PBL_HAPTICS_ACTUATOR_ERM,                          \
++                                .amplitude_max = PBL_HAPTICS_AMPLITUDE_MAX),                   \
++    .enable = _enable,                                                                        \
++    .power = _power,                                                                          \
++  }
++
++/** @} */
+diff --git a/include/pbl/drivers/input/gpio_keys.h b/include/pbl/drivers/input/gpio_keys.h
+index da628d64a42ef0a6066c0917d99af51e1379e9df..19a9264d377366224afd386c2ad50aca62ef28bb 100644
+--- a/include/pbl/drivers/input/gpio_keys.h
++++ b/include/pbl/drivers/input/gpio_keys.h
+@@ -27,7 +27,7 @@
+  * @code{.c}
+  * PBL_INPUT_GPIO_KEYS_DEFINE(BUTTONS, "buttons",
+  *   PBL_INPUT_GPIO_KEYS_KEY("Back", PBL_GPIO(&dt_gpio0, 28, PBL_GPIO_ACTIVE_LOW |
+- * PBL_GPIO_PULL_UP), PBL_INPUT_KEY_BACK, 40, true),
++ * PBL_GPIO_PULL_UP), PBL_INPUT_KEY_BACK, 40, true, 0, 0, 0),
+  *   ...);
+  * @endcode
+  * @{
+@@ -45,8 +45,20 @@ struct pbl_input_gpio_keys_key {
+   uint16_t debounce_interval_ms;
+   /** Whether the key wakes the system from power-off, @c wakeup-source. */
+   bool wakeup_source;
++  /** Code clicked when released after a hold, 0 for none, @c hold-code (gpio_keys_hold.c). */
++  uint16_t hold_code;
++  /** Code held down after a long hold, @c long-code. */
++  uint16_t long_code;
++  /** Code held down after a longer hold, @c longer-code. */
++  uint16_t longer_code;
+ };
+ 
++/** Hold times of keys with a hold code, in ms: medium, long, longer, synthetic long press. */
++#define PBL_INPUT_GPIO_KEYS_HOLD_MS        500U
++#define PBL_INPUT_GPIO_KEYS_LONG_HOLD_MS   1500U
++#define PBL_INPUT_GPIO_KEYS_LONGER_HOLD_MS 2500U
++#define PBL_INPUT_GPIO_KEYS_SYNTH_LONG_MS  600U
++
+ /** @cond INTERNAL_HIDDEN */
+ struct pbl_input_gpio_keys_key_state {
+   const struct pbl_input_gpio_keys_key *key;
+@@ -56,7 +68,14 @@ struct pbl_input_gpio_keys_key_state {
+   struct pbl_delayed_work dwork;
+ #endif
+   bool pressed;
++  struct pbl_timer hold_timer;
++  struct pbl_timer synth_timer;
++  uint8_t phase;
++  uint16_t synth_code;
+ };
++
++void pbl_input_gpio_keys_hold_init(struct pbl_input_gpio_keys_key_state *state);
++void pbl_input_gpio_keys_hold_report(struct pbl_input_gpio_keys_key_state *state);
+ /** @endcond */
+ 
+ /** @brief Keys on GPIOs. */
+@@ -83,14 +102,21 @@ int pbl_input_gpio_keys_init(const struct pbl_device *dev);
+  * @param _code @ref PBL_INPUT_EV_KEY code.
+  * @param _debounce_interval_ms Debounce interval in ms.
+  * @param _wakeup_source Whether the key wakes the system from power-off.
++ * @param _hold_code Code clicked after a medium hold, 0 for none.
++ * @param _long_code Code held down after a long hold, 0 for the hold code.
++ * @param _longer_code Code held down after a longer hold, 0 for none.
+  */
+-#define PBL_INPUT_GPIO_KEYS_KEY(_label, _gpio, _code, _debounce_interval_ms, _wakeup_source) \
++#define PBL_INPUT_GPIO_KEYS_KEY(_label, _gpio, _code, _debounce_interval_ms, _wakeup_source, \
++                                _hold_code, _long_code, _longer_code)                        \
+   {                                                                                          \
+     .label = (_label),                                                                       \
+     .gpio = _gpio,                                                                           \
+     .code = (_code),                                                                         \
+     .debounce_interval_ms = (_debounce_interval_ms),                                         \
+     .wakeup_source = (_wakeup_source),                                                       \
++    .hold_code = (_hold_code),                                                               \
++    .long_code = (_long_code),                                                               \
++    .longer_code = (_longer_code),                                                           \
+   }
+ 
+ /**
+diff --git a/include/pbl/drivers/sensor/accel/sc7a20.h b/include/pbl/drivers/sensor/accel/sc7a20.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed3f313580ca4f55c4d8de7038ceba57030ecce1
+--- /dev/null
++++ b/include/pbl/drivers/sensor/accel/sc7a20.h
+@@ -0,0 +1,95 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include <pbl/drivers/i2c.h>
++#include <pbl/drivers/intc.h>
++#include <pbl/drivers/sensor/driver.h>
++#include <pbl/kernel/timer.h>
++#include <pbl/kernel/work.h>
++
++/**
++ * @defgroup drivers_sensor_accel_sc7a20 Silan SC7A20
++ * @ingroup drivers_sensor
++ * @brief Accelerometer driver for the SC7A20 (LIS2DH-compatible registers), +-4 g high resolution.
++ *
++ * Streams through the hardware FIFO, drained by a poll that also runs the Kospet Rock's wake
++ * gestures (twist and look, reported as shake events); double tap uses the click engine on INT1.
++ * @{
++ */
++
++/** @cond INTERNAL_HIDDEN */
++struct pbl_sc7a20_state {
++  const struct pbl_sc7a20 *dev;
++  struct pbl_work work;
++  uint32_t sampling_interval_us;
++  struct pbl_timer twist_timer;
++  struct pbl_work twist_work;
++  int32_t last_x, last_y, last_z;
++  uint16_t twist_ms;
++  uint16_t idle_ms;
++  int16_t twist_thresh;
++  /* Stock "look at the watch" detector (Kospet Rock firmware FUN_0002d260): tilt reached since
++   * the watch was last flat or tilted away, mg; 0 when re-armed. */
++  int16_t look_base;
++  uint8_t health_n; /* polls since the configuration was last checked */
++  bool have_last;
++  bool shake;
++  bool double_tap;
++  bool irq_ready;
++  /* Sample streaming (steps, sleep, apps): hardware FIFO drained by the poll above, samples in
++   * chip frame and mg, reported once num_samples have accumulated. */
++  uint32_t req_interval_us; /* requested sampling interval, 0 when not sampling */
++  int32_t latency_us;
++  uint32_t num_samples;
++  uint16_t count;
++  int16_t batch[32][3];
++  int16_t newest[3];
++  uint64_t newest_us;
++};
++/** @endcond */
++
++/** @brief SC7A20 accelerometer. */
++struct pbl_sc7a20 {
++  /** Sensor, child of the I2C bus. */
++  struct pbl_sensor sensor;
++  /** Driver state. */
++  struct pbl_sc7a20_state *state;
++  /** I2C device. */
++  struct pbl_i2c_dev i2c;
++  /** INT1: double tap (click), active high. */
++  struct pbl_irq_spec irq;
++};
++
++/** @cond INTERNAL_HIDDEN */
++extern const struct pbl_sensor_ops pbl_sc7a20_ops;
++extern const struct pbl_sensor_chan pbl_sc7a20_chans[3];
++/** @endcond */
++
++/**
++ * @brief Define an SC7A20.
++ *
++ * @param sym Symbol of the instance, a struct pbl_sensor.
++ * @param _bus I2C bus.
++ * @param _addr 7-bit I2C address.
++ * @param _mount Mounting, from PBL_SENSOR_MOUNT_MATRIX().
++ * @param _irq INT1, from PBL_IRQ_SPEC().
++ */
++#define PBL_SC7A20_DEFINE(sym, _bus, _addr, _mount, _irq)                                     \
++  PBL_SENSOR_STREAM_STATE_DEFINE(sym, 2, 32 * 6);                                             \
++  static struct pbl_sc7a20_state sym##_sc7a20_state;                                          \
++  PBL_DEVICE_INSTANCE(sym, struct pbl_sc7a20, struct pbl_sensor, sensor) = {                  \
++    .sensor = PBL_SENSOR_INIT(sym, "sc7a20", &(_bus)->dev, &pbl_sc7a20_ops, pbl_sc7a20_chans,  \
++                              PBL_BIT(PBL_SENSOR_EVENT_SHAKE) |                               \
++                                  PBL_BIT(PBL_SENSOR_EVENT_DOUBLE_TAP),                       \
++                              _mount),                                                        \
++    .state = &sym##_sc7a20_state,                                                             \
++    .i2c = PBL_I2C_DEV(_bus, _addr),                                                          \
++    .irq = _irq,                                                                              \
++  }
++
++/** @} */
+diff --git a/include/pbl/drivers/sensor/ppg/hrs3603.h b/include/pbl/drivers/sensor/ppg/hrs3603.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..022f9cfe7f14356cc9b798a5ca2544a6f9274301
+--- /dev/null
++++ b/include/pbl/drivers/sensor/ppg/hrs3603.h
+@@ -0,0 +1,124 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include <pbl/drivers/gpio.h>
++#include <pbl/drivers/i2c.h>
++#include <pbl/drivers/intc.h>
++#include <pbl/drivers/sensor/driver.h>
++#include <pbl/kernel/timer.h>
++#include <pbl/kernel/work.h>
++
++/**
++ * @defgroup drivers_sensor_ppg_hrs3603 HRS3603
++ * @ingroup drivers_sensor
++ * @brief PPG front end for the Tianyihexin HRS3603/HX3603 (Kospet Rock, 0x44).
++ *
++ * Sensor handling follows the Kospet Rock stock firmware (MOY-NAY5-2.0.3, reverse-engineered,
++ * reports/HRS3603_STOCK_RE.md): its heart-rate register mode at 16 Hz, the 16-sample FIFO read on
++ * the sensor's interrupt, the optical DC-offset loop (register 0x06, raw LED phase kept between
++ * 200000 and 450000) and contact detection on the second phase pair (0xA6, worn above 5000).
++ * Without interrupts within 3 s it falls back to polling 0xA0 at 16 Hz with gaps filled from
++ * timestamps. Rates come from the hrs3603_alg HRM backend (spectral, accelerometer motion
++ * cancelling).
++ * Only a part that identifies as 0x23 is ever written; it sleeps whenever no session holds it.
++ * @{
++ */
++
++/** How samples arrive. */
++enum hrs3603_mode {
++  HRS3603_MODE_OFF,
++  HRS3603_MODE_FIFO, /**< FIFO batches on the INT pin, as the stock firmware */
++  HRS3603_MODE_POLL, /**< fallback: 0xA0 polled at 16 Hz */
++  HRS3603_MODE_REST, /**< off the wrist: LED off, a short look 10 s later and then whenever it moved */
++};
++
++/** Diagnostics for validation on the watch (Settings > System > Information). */
++struct hrs3603_diag {
++  enum hrs3603_mode mode;
++  float fs;            /**< measured sample rate, Hz */
++  uint8_t dc;          /**< register 0x06 */
++  bool worn;
++  uint32_t p0;         /**< raw LED phase, the DC loop's input */
++  uint32_t ir;         /**< contact phase difference */
++  uint32_t batches, irqs, invalid, gaps;
++  uint32_t dc_changes;  /**< DC register moves, for the backend to absorb the step */
++  uint8_t bpm, confidence;
++  uint16_t motion_mg;
++};
++
++/** @cond INTERNAL_HIDDEN */
++struct pbl_hrs3603_state {
++  bool present;
++  bool enabled;
++  bool irq_ready;
++  enum hrs3603_mode mode;
++  struct pbl_timer timer;
++  struct pbl_work work;
++  volatile bool irq_pending;
++  uint64_t last_batch_ticks, poll_t0_ticks, enable_ticks;
++  uint32_t poll_done;
++  uint8_t dc, gain, led;
++  uint8_t worn_n, off_n;
++  uint8_t off_batches, off_limit; /**< batches in a row without contact, and how many mean rest */
++  uint64_t rest_ticks;
++  volatile bool moved; /**< since the last look */
++  uint8_t odd_batches; /**< consecutive implausible batch intervals */
++  bool fifo_failed;
++  int32_t req_mhz;
++  int32_t latency_us;
++  struct hrs3603_diag diag;
++};
++/** @endcond */
++
++/** @brief HRS3603 PPG front end. */
++struct pbl_hrs3603 {
++  /** Sensor, child of the I2C bus. */
++  struct pbl_sensor sensor;
++  /** Driver state. */
++  struct pbl_hrs3603_state *state;
++  /** I2C device. */
++  struct pbl_i2c_dev i2c;
++  /** INT (FIFO threshold), irq.intc nullptr when not wired: polling only. */
++  struct pbl_irq_spec irq;
++  /** INT as an input. */
++  struct pbl_gpio irq_input;
++};
++
++/** @cond INTERNAL_HIDDEN */
++extern const struct pbl_sensor_ops pbl_hrs3603_ops;
++extern const struct pbl_sensor_chan pbl_hrs3603_chans[1];
++/** @endcond */
++
++/**
++ * @brief Define an HRS3603.
++ *
++ * @param sym Symbol of the instance, a struct pbl_sensor.
++ * @param _bus I2C bus.
++ * @param _addr 7-bit I2C address.
++ * @param ... Designated initializers of the optional fields: @c irq and @c irq_input.
++ */
++#define PBL_HRS3603_DEFINE(sym, _bus, _addr, ...)                                              \
++  PBL_SENSOR_STREAM_STATE_DEFINE(sym, 2, 16 * 3);                                              \
++  static struct pbl_hrs3603_state sym##_hrs3603_state = {.latency_us = PBL_SENSOR_LATENCY_NONE}; \
++  PBL_DEVICE_INSTANCE(sym, struct pbl_hrs3603, struct pbl_sensor, sensor) = {                  \
++    .sensor = PBL_SENSOR_INIT(sym, "hrs3603", &(_bus)->dev, &pbl_hrs3603_ops,                  \
++                              pbl_hrs3603_chans, 0U, PBL_SENSOR_MOUNT_IDENTITY),               \
++    .state = &sym##_hrs3603_state,                                                             \
++    .i2c = PBL_I2C_DEV(_bus, _addr) __VA_OPT__(, ) __VA_ARGS__,                                \
++  }
++
++/** @brief Diagnostics snapshot. */
++void hrs3603_get_diag(struct hrs3603_diag *diag);
++
++/** @brief Acceleration in milli-g, while a session runs: movement ends the rest off the wrist. */
++void hrs3603_accel(int16_t x, int16_t y, int16_t z);
++
++/** Whether the sensor is measuring (LED on); from any context. */
++bool hrs3603_is_on(void);
++
++/** @brief Record the backend's latest result in the diagnostics. */
++void hrs3603_set_result(uint8_t bpm, uint8_t confidence, uint16_t motion_mg);
++
++/** @} */
+diff --git a/include/pbl/drivers/sensor/ppg/hrs3603_alg.h b/include/pbl/drivers/sensor/ppg/hrs3603_alg.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..53e63c1e84afc698375af30ed7d43d580ff4b83d
+--- /dev/null
++++ b/include/pbl/drivers/sensor/ppg/hrs3603_alg.h
+@@ -0,0 +1,92 @@
++/* SPDX-FileCopyrightText: 2026 Kospet Rock port contributors */
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/**
++ * @defgroup drivers_hrm_hrs3603_alg HRS3603 heart-rate estimator
++ * @ingroup drivers_hrm_hrs3603
++ * @brief Spectral heart-rate estimator for HRS3603 PPG, with accelerometer motion rejection.
++ *
++ * Modelled on the Kospet Rock stock firmware (MOY-NAY5-2.0.3, reverse-engineered 2026-11-25, see
++ * reports/HRS3603_STOCK_RE.md): band-pass 0.6..3.6 Hz, 8 s window advanced every second,
++ * spectrum over 40..200 BPM, accelerometer spectrum to recognise motion peaks, peak tracking.
++ * Unlike the stock code it never invents or clamps readings into a "plausible" range, takes the
++ * measured sample rate instead of assuming one, and derives confidence from the spectrum.
++ *
++ * Plain C, no OS dependencies: host-tested by scripts/check_hrs3603 (synthetic PPG benchmark).
++ * @{
++ */
++
++/** Window: up to 8 s at up to 20 Hz. */
++#define HRS_ALG_MAX_WIN 160U
++/** BPM range searched. */
++#define HRS_ALG_MIN_BPM 40
++#define HRS_ALG_MAX_BPM 200
++#define HRS_ALG_NBINS (HRS_ALG_MAX_BPM - HRS_ALG_MIN_BPM + 1)
++/** Taps per accelerometer axis of the motion canceller. */
++#define HRS_ALG_NLMS_TAPS 6
++
++/** Biquad (direct form I). */
++typedef struct {
++  float b0, b1, b2, a1, a2;
++  float x1, x2, y1, y2;
++} HrsBiquad;
++
++/** Estimator state (about 1.6 KB). */
++typedef struct {
++  float fs;          /**< sample rate in use, Hz */
++  uint16_t win;      /**< window length in samples (8 s) */
++  uint16_t hop;      /**< samples between estimates (1 s) */
++  uint16_t head, filled, since;
++  float ppg[HRS_ALG_MAX_WIN];
++  int16_t acc[3][HRS_ALG_MAX_WIN];
++  bool acc_seen;     /**< any accelerometer data in the window */
++  HrsBiquad hp, lp, ahp[3], alp[3];
++  /* preprocessing */
++  int32_t prev, offset;
++  bool dc_pending;   /**< the driver moved the DC offset: absorb the next step */
++  uint32_t nsamples;
++  uint16_t invalid_run;
++  /* motion canceller (NLMS, accelerometer axes as reference) */
++  float w[3][HRS_ALG_NLMS_TAPS];
++  float u[3][HRS_ALG_NLMS_TAPS];
++  float acc_pow;     /**< running band-limited acceleration power, mg^2 */
++  /* tracking */
++  float track;       /**< tracked BPM, 0: none */
++  float out;         /**< reported BPM, 0: none */
++  float cand;        /**< re-acquisition candidate */
++  uint8_t cand_n;    /**< consecutive updates the candidate held */
++  uint8_t lost;      /**< consecutive low-confidence updates */
++} HrsAlg;
++
++/** Result of an update. */
++typedef struct {
++  uint8_t bpm;        /**< 0: none */
++  uint8_t confidence; /**< 0..100, from the spectrum */
++  float bpm_raw;      /**< this update's estimate before output smoothing */
++  float motion_mg;    /**< band-limited acceleration RMS, mg */
++  float concentration;/**< share of band power around the chosen peak, 0..1 */
++  bool motion_masked; /**< a peak was rejected as motion */
++  bool harmonic_fix;  /**< the strongest peak was the 2nd harmonic */
++} HrsAlgOut;
++
++/** Start over at sample rate @p fs (Hz, 8..20). */
++void hrs_alg_init(HrsAlg *a, float fs);
++
++/** Update the sample rate to the measured one; keeps the window when the change is small. */
++void hrs_alg_set_fs(HrsAlg *a, float fs);
++
++/** The driver changed the optical DC offset: the next sample's step is not signal. */
++void hrs_alg_dc_changed(HrsAlg *a);
++
++/**
++ * One PPG sample (0: invalid) with the accelerometer at the same moment (mg, watch axes;
++ * @p acc may be nullptr). Returns true when a new estimate is in @p out (once per second).
++ */
++bool hrs_alg_push(HrsAlg *a, int32_t ppg, const int16_t *acc, HrsAlgOut *out);
++
++/** @} */
