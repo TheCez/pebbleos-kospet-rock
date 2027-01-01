@@ -40,6 +40,8 @@ After a conflict: fix the marked files, `git add` them, `git -c core.editor=true
 3. Kconfig: unknown or doubled options stop the build. If upstream renamed an option of `rock.conf`, use the new name with the same meaning.
 4. Refresh, check, guard. Repeat until `CHECK_OK` and `GUARD_OK`.
 5. Write `build/agent-report.md`: what conflicted, what you changed and why, what to try on the watch. Short.
+   Also read the second list of `build/report.md` (kernel, file system, flash, clock), and name each upstream change there that reaches
+   the Rock, even if nothing conflicted: what could go wrong on the watch, and how to try exactly that.
 
 ## Never
 
