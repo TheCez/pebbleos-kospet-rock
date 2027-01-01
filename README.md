@@ -68,7 +68,7 @@ A check on a computer can't prove that a watch starts. That is why betas exist.
 | --- | --- |
 | `COPILOT_TOKEN` | A [fine-grained token](https://github.com/settings/personal-access-tokens/new) of an account with Copilot, with the account permission "Copilot Requests" and nothing else |
 | `RELEASES_KEY` | Deploy key with write access to rock-releases |
-| `UPDATER_KEY` | Deploy key with read access to rock-updater; not needed once that is public |
+| `UPDATER_KEY` | Deploy key with read access to rock-updater; only needed while that is private |
 
 If an update stops for a human: read the issue and the summary of its run, whose file `move` holds the changed patches. Either
 fix the patches on beta as `AGENTS.md` describes, or run **Follow upstream** again with "I have read the start-up changes".
