@@ -40,8 +40,30 @@ jobs:
           mkdir out; cp build/releases/pt_crisp/rock_pt_crisp_update.zip out/rock_pebbleos_update.zip; cp sizes.md upstream.env out/
       - uses: actions/upload-artifact@v7
         with: { name: firmware, path: port/out, if-no-files-found: error }
+  tests: # on GitHub only: thousands of files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container: { image: 'ghcr.io/coredevices/pebbleos-docker:v23' }
+    defaults: { run: { shell: bash } }
+    env: { CCACHE_DIR: "${{ github.workspace }}/.ccache", CCACHE_MAXSIZE: 2G }
+    steps:
+      - run: git config --system --add safe.directory '*'
+      - uses: actions/checkout@v7
+        with: { ref: "${{ inputs.ref || github.sha }}", path: port, fetch-depth: 0, persist-credentials: false }
+      - uses: actions/cache/restore@v6
+        with: { path: .ccache, key: "ccache-unit-${{ github.run_id }}", restore-keys: ccache-unit- }
+      - name: PebbleOS with our patches
+        run: cd port && ./apply.sh && cd worktrees/core-build && pip install -q -r requirements.txt
+      - name: Every unit and fuzz test
+        run: cd port && scripts/unit_tests.sh | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: unit-log, path: port/build/unit.log, if-no-files-found: ignore }
+      - if: always()
+        uses: actions/cache/save@v6
+        with: { path: .ccache, key: "ccache-unit-${{ github.run_id }}" }
   publish:
-    needs: build
+    needs: [build, tests]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7

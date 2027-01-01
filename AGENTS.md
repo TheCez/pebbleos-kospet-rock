@@ -26,6 +26,7 @@ scripts/rebase.sh [commit]      # move to a newer PebbleOS; exit 10 = conflicts 
 # edit files in worktrees/core-build
 scripts/refresh_patches.sh      # working folder -> patches/ and upstream.env
 scripts/check_all.sh            # tests, build, start-up, memory and size checks. Must end with CHECK_OK
+scripts/unit_tests.sh -R hrm    # some of the 640 unit tests (all of them: no options). On GitHub, check_all.sh runs them all
 python3 scripts/guard.py HEAD   # would this pass without a human?
 ```
 
