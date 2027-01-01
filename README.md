@@ -53,7 +53,8 @@ Only the differences live here. `upstream.env` names the PebbleOS commit they we
 - **Checks** (`scripts/check_all.sh`): the port's tests; device order and parents, settings, RAM layout; sizes of firmware, assets and stored
   copy; signature; the installer and switch programs run on an emulated chip.
 - Copilot has no write access and can't release; its patches are checked and built again on a clean machine.
-- Nothing new for the Rock upstream: no build, and no update in the app. The build number only goes up when the firmware changes.
+- Nothing new for the Rock upstream: no build, and no update in the app. Versions are PebbleOS's own
+  (`4.48.0`) and our maintenance number: `4.48.0.001`. That one starts again with each new PebbleOS version, and only goes up when the firmware changes.
 - Two branches: **beta** has the newest patches, **main** those tried on a watch. Automatic updates go onto beta and come out as a beta build.
 - After trying it on a watch, run **Actions → Release**: it merges beta into main and makes that build the latest. Own changes go onto beta too.
 

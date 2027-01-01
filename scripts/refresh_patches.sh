@@ -13,5 +13,6 @@ d 0002-drivers drivers include kernel lib subsys
 d 0003-system pebble
 rest="$(git diff --cached --name-only "$base" -- . ':!boards' ':!soc' ':!tools' ':!third_party' ':!cmake' ':!drivers' ':!include' ':!kernel' ':!lib' ':!subsys' ':!pebble')"
 [ -z "$rest" ] || { echo "these changes belong to no patch: $rest"; exit 1; }
-sed -i "s/^UPSTREAM_REV=.*/UPSTREAM_REV=$base/" "$P/upstream.env"
+v="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' "$base")"
+sed -i "s/^UPSTREAM_REV=.*/UPSTREAM_REV=$base/; s/^UPSTREAM_VERSION=.*/UPSTREAM_VERSION=$v/" "$P/upstream.env"
 echo "PATCHES_OK on ${base:0:9}"

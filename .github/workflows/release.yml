@@ -4,7 +4,7 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
-      tested: { description: 'Number of the beta you tested, as the app shows it (empty: the newest)', default: '' }
+      tested: { description: 'Version of the beta you tested, as the app shows it (empty: the newest)', default: '' }
 permissions: { contents: write }
 concurrency: { group: release }
 jobs:
@@ -16,10 +16,9 @@ jobs:
       - env: { GH_TOKEN: "${{ github.token }}", RELEASES_KEY: "${{ secrets.RELEASES_KEY }}", TESTED: "${{ inputs.tested }}" }
         run: |
           stop() { echo "::error::$1"; exit 1; }
-          n="$(git rev-list --count HEAD -- patches upstream.env asset_installer)"
-          [ -z "$TESTED" ] || [ "${TESTED#rock}" = "$n" ] || stop "You tested $TESTED, but the branch beta is at $n by now: try that one first."
-          tag="$(gh api "repos/TheCez/rock-releases/releases?per_page=100" | jq -r --arg a "pebbleos-" --arg z "-rock$n" '[.[].tag_name | select(startswith($a) and endswith($z))][0] // empty')"
-          [ -n "$tag" ] || stop "Build $n isn't in rock-releases: did its build fail?"
+          v="$(scripts/version.sh)"; n="${v#v}"; n="${n/-/.}"; tag="pebbleos-$v"
+          [ -z "$TESTED" ] || [ "$TESTED" = "$n" ] || stop "You tested $TESTED, but the branch beta is at $n by now: try that one first."
+          gh release view "$tag" -R TheCez/rock-releases >/dev/null || stop "Build $n isn't in rock-releases: did its build fail?"
           git fetch -q origin main; git merge-base --is-ancestor origin/main HEAD || stop "main has changes that beta lacks: merge main into beta, and test that build."
           git push -q origin HEAD:main
           scripts/publish.sh --release "$tag"
