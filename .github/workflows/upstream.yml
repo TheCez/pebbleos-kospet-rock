@@ -20,10 +20,11 @@ jobs:
       image: 'ghcr.io/coredevices/pebbleos-docker:v23'
       volumes: ['/usr/local/lib/android:/host/android', '/usr/share/dotnet:/host/dotnet', '/usr/share/swift:/host/swift'] # GitHub's machine: unused, 20 GB
     defaults: { run: { shell: bash } }
-    env: { ROCK_UNIT_TESTS: 1, CCACHE_DIR: "${{ github.workspace }}/.ccache", CCACHE_MAXSIZE: 2G } # check_all.sh runs the unit tests too
+    env: { ROCK_UNIT_TESTS: 1, CCACHE_MAXSIZE: 2G } # check_all.sh runs the unit tests too
     outputs: { moved: "${{ steps.look.outputs.moved }}", rev: "${{ steps.look.outputs.rev }}", ai: "${{ steps.git.outputs.ai }}" }
     steps:
       - run: rm -rf /host/*/* && df -h . # room for the unit tests
+      - run: echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache" >> "$GITHUB_ENV" # github.workspace would be the path outside of the container
       - run: git config --system --add safe.directory '*' && apt-get -qq update && apt-get -qq install -y curl openssh-client unzip zlib1g-dev >/dev/null
       - uses: actions/checkout@v7
         with: { ref: beta, path: port, fetch-depth: 0, persist-credentials: false }
@@ -72,6 +73,9 @@ jobs:
       - if: steps.git.outputs.ai
         name: Check Copilot's work
         run: cd port && scripts/check_all.sh && { echo "### Repaired by Copilot"; cat build/agent-report.md 2>/dev/null || echo "(no report)"; } | tee -a "$GITHUB_STEP_SUMMARY" > build/agent.md
+      - if: always() && steps.look.outputs.moved
+        uses: actions/cache/save@v6
+        with: { path: .ccache, key: "ccache-unit-${{ github.run_id }}" }
       - if: steps.look.outputs.moved
         run: cd port && mkdir -p move/patches && cp patches/*.patch move/patches/ && cp upstream.env build/report.md move/ && { cp build/agent.md move/ 2>/dev/null || true; }
       - if: steps.look.outputs.moved

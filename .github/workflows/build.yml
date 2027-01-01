@@ -47,9 +47,10 @@ jobs:
       image: 'ghcr.io/coredevices/pebbleos-docker:v23'
       volumes: ['/usr/local/lib/android:/host/android', '/usr/share/dotnet:/host/dotnet', '/usr/share/swift:/host/swift'] # GitHub's machine: unused, 20 GB
     defaults: { run: { shell: bash } }
-    env: { CCACHE_DIR: "${{ github.workspace }}/.ccache", CCACHE_MAXSIZE: 2G }
+    env: { CCACHE_MAXSIZE: 2G }
     steps:
       - run: rm -rf /host/*/* && df -h . # room for the unit tests
+      - run: echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache" >> "$GITHUB_ENV" # github.workspace would be the path outside of the container
       - run: git config --system --add safe.directory '*'
       - uses: actions/checkout@v7
         with: { ref: "${{ inputs.ref || github.sha }}", path: port, fetch-depth: 0, persist-credentials: false }
@@ -63,7 +64,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with: { name: unit-log, path: port/build/unit.log, if-no-files-found: ignore }
       - if: always()
-        run: df -h .; du -sh port/build/unit || true
+        run: df -h .; du -sh port/build/unit .ccache; ccache --show-stats || true
       - if: always()
         uses: actions/cache/save@v6
         with: { path: .ccache, key: "ccache-unit-${{ github.run_id }}" }
