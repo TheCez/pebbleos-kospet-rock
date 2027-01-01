@@ -47,7 +47,7 @@ jobs:
           r=0; scripts/rebase.sh "$REV" 2>&1 | tee build/problem.log || r=$?
           scripts/upstream_report.sh "$old" "$REV" > build/report.md; cat build/report.md >> "$GITHUB_STEP_SUMMARY"
           git -C worktrees/core-build submodule update -q --init --recursive --depth 1 --jobs 8
-          pip install -q -r worktrees/core-build/requirements.txt; scripts/setup.sh
+          (cd worktrees/core-build && pip install -q -r requirements.txt); scripts/setup.sh
           if [ $r = 0 ] && scripts/check_all.sh 2>&1 | tee build/problem.log; then echo "Moved by git alone; no AI needed." >> "$GITHUB_STEP_SUMMARY"
           else echo "ai=yes" >> "$GITHUB_OUTPUT"; fi
       - if: steps.git.outputs.ai
