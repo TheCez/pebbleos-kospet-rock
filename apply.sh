@@ -16,5 +16,10 @@ git add pebble/apps/normal/resources
 # Same content, same commit: the version on the watch says which patches it has
 D="$(git log -1 --format=%cI)"
 GIT_AUTHOR_DATE="$D" GIT_COMMITTER_DATE="$D" git -c user.name="Rock port" -c user.email=rock-port@localhost commit -q --no-verify -m "Kospet Rock port"
+# The version on the watch, as v4.48.0-rock16: upstream's, and a number that only goes up (commits of this repository)
+[ "$(git -C "$P" rev-parse --is-shallow-repository)" = false ] || { echo "the version number needs the full history: git fetch --unshallow"; exit 1; }
+base="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' "$UPSTREAM_REV")"
+git tag -l 'v*-rock*' | xargs -r git tag -d >/dev/null
+GIT_COMMITTER_DATE="$D" git -c user.name="Rock port" -c user.email=rock-port@localhost tag -a -m "Kospet Rock port" "$base-rock$(git -C "$P" rev-list --count HEAD)"
 [ "${1:-}" = --no-submodules ] || git submodule update -q --init --recursive --depth 1 --jobs 8
 echo "APPLIED $(git describe --always) on ${UPSTREAM_REV:0:9}"

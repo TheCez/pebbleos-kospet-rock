@@ -25,7 +25,7 @@ jobs:
     steps:
       - run: git config --system --add safe.directory '*'
       - uses: actions/checkout@v7
-        with: { ref: "${{ inputs.ref || github.sha }}", path: port, persist-credentials: false }
+        with: { ref: "${{ inputs.ref || github.sha }}", path: port, fetch-depth: 0, persist-credentials: false }
       - uses: actions/checkout@v7
         with: { repository: TheCez/rock-updater, path: rock-updater, persist-credentials: false, ssh-key: "${{ secrets.UPDATER_KEY }}" }
       - name: PebbleOS with our patches

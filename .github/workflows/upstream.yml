@@ -21,7 +21,7 @@ jobs:
     steps:
       - run: git config --system --add safe.directory '*'
       - uses: actions/checkout@v7
-        with: { path: port, persist-credentials: false }
+        with: { path: port, fetch-depth: 0, persist-credentials: false }
       - uses: actions/checkout@v7
         with: { repository: TheCez/rock-updater, path: rock-updater, persist-credentials: false, ssh-key: "${{ secrets.UPDATER_KEY }}" }
       - id: look
