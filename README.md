@@ -50,7 +50,7 @@ Only the differences live here. `upstream.env` names the PebbleOS commit they we
 ```
 
 - **Guard** (`scripts/guard.py`, rules in `boot/guard.txt`): start-up code, board settings and features can't change unseen.
-- **Checks** (`scripts/check_all.sh`): PebbleOS's own unit and fuzz tests, about 640 (on GitHub); the port's tests; device order and parents, settings, RAM layout; sizes of firmware, assets and stored
+- **Checks** (`scripts/check_all.sh`): the port's own tests (PebbleOS's developers run theirs); device order and parents, settings, RAM layout; sizes of firmware, assets and stored
   copy; signature; the installer and switch programs run on an emulated chip.
 - Copilot adds a test when a repair changes how our code works. Tests can only be added, never weakened.
 - Copilot has no write access and can't release; its patches are checked and built again on a clean machine.
