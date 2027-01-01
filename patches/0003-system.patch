@@ -192,7 +192,7 @@ index 645d13254f1efc7ee66b0095b2341246202d4f79..2debf1dbb138140c9f9f8388b4ec0cee
      int "Sleep minute maximum score"
      default 330
 diff --git a/pebble/apps/common/services/activity/activity.c b/pebble/apps/common/services/activity/activity.c
-index ad634cc3b49ea1718aa1eed5676a86622ed61920..19d4e46a577671bd7f2c9a65ab7502dad06cc650 100644
+index 988a499bb6e1b6ec3f4a717360ad5fa585dc103e..e12696cbd27c354e7343588c645cae9be26653d0 100644
 --- a/pebble/apps/common/services/activity/activity.c
 +++ b/pebble/apps/common/services/activity/activity.c
 @@ -94,6 +94,10 @@ static uint32_t prv_get_hrm_period_sec(void) {
@@ -975,10 +975,10 @@ index 1e1fb3d3fa7350370a32862d6abf392ec8b69298..0821ccc0f19b0d21be6e06a6f1e76fd0
 +endif()
  pbl_library_sources(${sources})
 diff --git a/pebble/apps/common/system/fault_handling.c b/pebble/apps/common/system/fault_handling.c
-index 6130ec00c820ab8f342fa121a710c953035c74b0..8fc735d274fd91d352c0c2d684beb20682a4d9cd 100644
+index c9bcd6acaf27bbdb12172bbec896751b31fb45fe..3524b4eeffb5289dca9851e1162a0e9763edd013 100644
 --- a/pebble/apps/common/system/fault_handling.c
 +++ b/pebble/apps/common/system/fault_handling.c
-@@ -158,8 +158,19 @@ void PBL_NOINLINE app_crashed(void) {
+@@ -158,9 +158,20 @@ void PBL_NOINLINE app_crashed(void) {
    __asm volatile("");
  }
  
@@ -990,7 +990,8 @@ index 6130ec00c820ab8f342fa121a710c953035c74b0..8fc735d274fd91d352c0c2d684beb206
 +  *lr = s_app_crash_lr;
 +}
 +
- static void prv_kill_user_process(uint32_t stashed_lr) {
+ // Also called from the fault exception.
+ static void prv_close_user_process(uint32_t stashed_lr) {
    PebbleTask task = pebble_task_get_current();
 +  s_app_crash_count++;
 +  s_app_crash_task = (task == PebbleTask_App) ? 1U : (task == PebbleTask_Worker ? 2U : 0U);
@@ -2061,10 +2062,10 @@ index a90b2a0818bb7be71585774276e1a9e2342b7053..0a4677c54eb926ea0016ecf55f5a4902
  
    LauncherAppGlance *glance = nullptr;
 diff --git a/pebble/apps/normal/system/music.c b/pebble/apps/normal/system/music.c
-index 2724b7a239f533527ba3ac6eb4e350af3be41999..a4c4e6cc01a62472464e71248846069c4d26d62e 100644
+index 624e8a16091bf210a870779b3b39d6aeffc8b8bf..2bb9d6545fbf2e897b7490b28aaa996e6632d8f5 100644
 --- a/pebble/apps/normal/system/music.c
 +++ b/pebble/apps/normal/system/music.c
-@@ -37,7 +37,9 @@
+@@ -38,7 +38,9 @@
  
  // Album art needs a colour display with enough RAM for a full-screen 4-bpp cover; only emery and
  // gabbro qualify. Flint and lower never request it, so their layout stays text-only.
@@ -2101,10 +2102,10 @@ index 5185b83cc361d681b94f6753991541163c9730a8..0ffc01a50b7667758f3fe02e84901eb4
  }
  
 diff --git a/pebble/apps/normal/system/settings/display.c b/pebble/apps/normal/system/settings/display.c
-index c3e4ffaa364b9dccb0e90a09548c30326dcdfe19..d2da8a27c13706ef78724cd4a8d38a0524f8c465 100644
+index dc1f95dd5832bd3342f154ab61283398d412d6f2..437553583fd139272e3da388d4fc3daba23e2ca7 100644
 --- a/pebble/apps/normal/system/settings/display.c
 +++ b/pebble/apps/normal/system/settings/display.c
-@@ -385,6 +385,11 @@ static bool prv_backlight_item_is_visible(uint16_t item) {
+@@ -386,6 +386,11 @@ static bool prv_backlight_item_is_visible(uint16_t item) {
      case SettingsBacklightTimeout:
        // Always shown, even when the backlight is off.
        return true;
@@ -2640,7 +2641,7 @@ index 3303d4882d74bc651976730b87a72754fb8e7d5d..f623e22d1b6c770ebbd493cb84021ebf
    MODULES settings time rand
    SOURCES
 diff --git a/pebble/tests/unit/services/activity/test_activity.c b/pebble/tests/unit/services/activity/test_activity.c
-index 5064a2b4d5e96fb96d48047018999d5f69e9b176..f4335f39165af3e9f545b4d8274cdfee691cee83 100644
+index 1d700a3da04acaefeccf5a6cd021ec515d6ec8c7..68e7cd21189f98280ce599d744224b7b0c6d4efa 100644
 --- a/pebble/tests/unit/services/activity/test_activity.c
 +++ b/pebble/tests/unit/services/activity/test_activity.c
 @@ -617,10 +617,17 @@ void activity_algorithm_post_process_sleep_sessions(uint16_t num_input_sessions,
@@ -2661,7 +2662,7 @@ index 5064a2b4d5e96fb96d48047018999d5f69e9b176..f4335f39165af3e9f545b4d8274cdfee
  }
  
  bool activity_algorithm_minute_file_info(bool compact_first, uint32_t *num_records,
-@@ -2595,6 +2602,92 @@ static void prv_advance_time_hr(uint32_t num_sec, uint8_t bpm, int confidence,
+@@ -2683,6 +2690,92 @@ static void prv_advance_time_hr(uint32_t num_sec, uint8_t bpm, int confidence,
    }
  }
  
@@ -2754,7 +2755,7 @@ index 5064a2b4d5e96fb96d48047018999d5f69e9b176..f4335f39165af3e9f545b4d8274cdfee
  // ---------------------------------------------------------------------------------------
  // Test that we subscribe to the HR events at the expected times
  PBL_TEST(activity, hrm_sampling_period) {
-@@ -2669,6 +2762,7 @@ PBL_TEST(activity, hrm_sampling_period) {
+@@ -2757,6 +2850,7 @@ PBL_TEST(activity, hrm_sampling_period) {
    }
    pbl_test_assert_eq(s_hrm_manager_update_interval, 1);
  }

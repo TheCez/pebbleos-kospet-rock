@@ -1209,10 +1209,10 @@ index 0000000000000000000000000000000000000000..9726ceac1b462584b9abe206d3bacbc5
 +  return 0;
 +}
 diff --git a/tools/cmake/kconfig.py b/tools/cmake/kconfig.py
-index 8f17afb9ab8914bbb3e3c72440f8d8cf75c341c4..3b60e927695c085481c266e984d6d3584833c7fb 100755
+index 292ed8625661bcb3ba672fb9bf5c3180b7fe7893..dc84b875ecc540b66d9d96b387a369f42f456ee9 100755
 --- a/tools/cmake/kconfig.py
 +++ b/tools/cmake/kconfig.py
-@@ -201,7 +201,12 @@ def main():
+@@ -203,7 +203,12 @@ def main():
      for name in names:
          app_conf = os.path.join(appdir, name)
          if os.path.exists(app_conf):

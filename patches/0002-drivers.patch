@@ -1093,7 +1093,7 @@ index 0000000000000000000000000000000000000000..7f049cc2c411e82e18b386fa33b3d165
 +  - prop: rotation
 +    default: 0
 diff --git a/drivers/flash/CMakeLists.txt b/drivers/flash/CMakeLists.txt
-index 2dbee9fca55790d3dfc2b15b9525633febf8414d..36ea3f7422b66acbc626d6cc43c713c0c97d48a4 100644
+index d13ab47f72b33feb2095159d0031349cd0d1a453..62e5f30dd7f3c185682604541a21ead5e5165a2a 100644
 --- a/drivers/flash/CMakeLists.txt
 +++ b/drivers/flash/CMakeLists.txt
 @@ -16,6 +16,7 @@ pbl_library_sources_ifdef(CONFIG_FLASH_SPI_NOR_MT25QL512A mt25ql512a.c)
@@ -1102,15 +1102,15 @@ index 2dbee9fca55790d3dfc2b15b9525633febf8414d..36ea3f7422b66acbc626d6cc43c713c0
  pbl_library_sources_ifdef(CONFIG_FLASH_SPI_NOR_PY25Q128HA py25q128ha.c)
 +pbl_library_sources_ifdef(CONFIG_FLASH_SPI_NOR_GENERIC generic_nor.c)
  pbl_library_sources_ifdef(CONFIG_FLASH_SPI_NOR_W25Q32JV w25q32jv.c)
+ pbl_library_sources_ifdef(CONFIG_FLASH_SPI_NOR_XT25F128F xt25f128f.c)
  pbl_library_sources_ifdef(CONFIG_FLASH_QEMU qemu.c)
- pbl_library_sources_ifdef(CONFIG_FLASH_NRF_RRAMC nrf_rramc.c)
 diff --git a/drivers/flash/Kconfig.spi_nor b/drivers/flash/Kconfig.spi_nor
-index ff098d56541dfe80fc35b6ecec60bc2da98a48c6..e736f208c2a606b1fbfad9aaa8515da621df45ef 100644
+index b5afd88d8948693b7a768d5272a06fdb6b694e73..d61c25f21b91b2becba316a4a01fda743eb365d0 100644
 --- a/drivers/flash/Kconfig.spi_nor
 +++ b/drivers/flash/Kconfig.spi_nor
-@@ -40,4 +40,11 @@ config FLASH_SPI_NOR_PY25Q128HA
- config FLASH_SPI_NOR_W25Q32JV
-     bool "Winbond W25Q32JV"
+@@ -43,4 +43,11 @@ config FLASH_SPI_NOR_W25Q32JV
+ config FLASH_SPI_NOR_XT25F128F
+     bool "XTX XT25F128F"
  
 +config FLASH_SPI_NOR_GENERIC
 +    bool "Generic SPI NOR part"
