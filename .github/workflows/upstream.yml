@@ -16,11 +16,14 @@ jobs:
   patch:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
-    container: { image: 'ghcr.io/coredevices/pebbleos-docker:v23' }
+    container:
+      image: 'ghcr.io/coredevices/pebbleos-docker:v23'
+      volumes: ['/usr/local/lib/android:/host/android', '/usr/share/dotnet:/host/dotnet', '/usr/share/swift:/host/swift'] # GitHub's machine: unused, 20 GB
     defaults: { run: { shell: bash } }
     env: { ROCK_UNIT_TESTS: 1, CCACHE_DIR: "${{ github.workspace }}/.ccache", CCACHE_MAXSIZE: 2G } # check_all.sh runs the unit tests too
     outputs: { moved: "${{ steps.look.outputs.moved }}", rev: "${{ steps.look.outputs.rev }}", ai: "${{ steps.git.outputs.ai }}" }
     steps:
+      - run: rm -rf /host/*/* && df -h . # room for the unit tests
       - run: git config --system --add safe.directory '*' && apt-get -qq update && apt-get -qq install -y curl openssh-client unzip zlib1g-dev >/dev/null
       - uses: actions/checkout@v7
         with: { ref: beta, path: port, fetch-depth: 0, persist-credentials: false }

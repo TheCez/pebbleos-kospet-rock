@@ -43,10 +43,13 @@ jobs:
   tests: # on GitHub only: thousands of files
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    container: { image: 'ghcr.io/coredevices/pebbleos-docker:v23' }
+    container:
+      image: 'ghcr.io/coredevices/pebbleos-docker:v23'
+      volumes: ['/usr/local/lib/android:/host/android', '/usr/share/dotnet:/host/dotnet', '/usr/share/swift:/host/swift'] # GitHub's machine: unused, 20 GB
     defaults: { run: { shell: bash } }
     env: { CCACHE_DIR: "${{ github.workspace }}/.ccache", CCACHE_MAXSIZE: 2G }
     steps:
+      - run: rm -rf /host/*/* && df -h . # room for the unit tests
       - run: git config --system --add safe.directory '*'
       - uses: actions/checkout@v7
         with: { ref: "${{ inputs.ref || github.sha }}", path: port, fetch-depth: 0, persist-credentials: false }
@@ -59,6 +62,8 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v7
         with: { name: unit-log, path: port/build/unit.log, if-no-files-found: ignore }
+      - if: always()
+        run: df -h .; du -sh port/build/unit || true
       - if: always()
         uses: actions/cache/save@v6
         with: { path: .ccache, key: "ccache-unit-${{ github.run_id }}" }
