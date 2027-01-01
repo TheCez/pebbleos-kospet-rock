@@ -1,6 +1,6 @@
 # Twice a month: moves the patches to the newest PebbleOS. git does it alone when nothing conflicts and every check passes;
 # otherwise Copilot repairs the patches. The result is checked again on a clean machine, by rules Copilot can't change,
-# then goes onto the branch beta, and out as a beta. main only changes with the Release action, after a test on a watch.
+# then goes onto the branch beta, and out as a beta. main only follows what was released in rock-releases, after a test on a watch.
 # Anything that fails opens an issue and changes nothing.
 name: Follow upstream
 on:
